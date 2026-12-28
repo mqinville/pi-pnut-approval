@@ -49,7 +49,7 @@ pi → Neovim.
 | Message | |
 | --- | --- |
 | `{t:"state", files:[{path, label, changes}]}` | On connecting and after every change to the review. |
-| `{t:"open"}` | Go to the first pending change. |
+| `{t:"open", path?}` | Go to the first pending change, or to the first one in that file. |
 | `{t:"close"}` | Quit, unless there are unsaved changes. |
 | reply to `view` | `{token, changes, created, disk?, missing?, error?}`. `disk` is the file's text, sent when the hash differs. |
 | reply to `act` | `{ok, disk?, missing?, kept?, stale?, error?}`. `kept`: text of yours overlapped the rejected change and was kept. |

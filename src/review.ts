@@ -128,9 +128,17 @@ export class Review {
 		}
 	}
 
-	/** Pending changes per file. */
-	pending(): { path: string; changes: number }[] {
-		return [...this.files].filter(([path]) => !this.gone.has(path)).map(([path, rec]) => ({ path, changes: rec.changes.length }));
+	/** Pending changes per file, and the lines they add and remove. */
+	pending(): { path: string; changes: number; added: number; removed: number; created: boolean }[] {
+		return [...this.files]
+			.filter(([path]) => !this.gone.has(path))
+			.map(([path, { changes, created }]) => ({
+				path,
+				changes: changes.length,
+				added: changes.reduce((sum, it) => sum + it.d - it.c, 0),
+				removed: changes.reduce((sum, it) => sum + it.b - it.a, 0),
+				created,
+			}));
 	}
 
 	private keep(path: string, rec: Rec | undefined): void {

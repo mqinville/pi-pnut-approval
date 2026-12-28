@@ -150,7 +150,11 @@ local function receive(line)
       if M.bufs[buf] then M.refresh(buf) end
     end
   elseif message.t == "open" then
-    M.open_file(M.files[1], 1)
+    local file = M.files[1]
+    for _, it in ipairs(M.files) do
+      if it.path == message.path then file = it end
+    end
+    M.open_file(file, 1)
   elseif message.t == "close" then
     if unsaved() then pipe:write('{"t":"dirty"}\n') else vim.cmd("qa!") end
   end

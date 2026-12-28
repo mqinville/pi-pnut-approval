@@ -114,6 +114,8 @@ test("draws added and removed lines, and moves through changes and files", async
 	await until("around", async () => (await t.name()) === "a.txt" && (await t.line()) === "three");
 	await t.keys("[r");
 	await until("back", async () => (await t.name()) === "c.txt");
+	t.send({ t: "open", path: t.path("b.txt") });
+	await until("opened at a file", async () => (await t.name()) === "b.txt" && (await t.line()) === "line 4");
 });
 
 test("accept and reject settle the change under the cursor and move on, across files", async () => {

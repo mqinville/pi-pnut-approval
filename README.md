@@ -12,7 +12,7 @@ Needs pi in a Rex pane, and Neovim 0.12.
 
 ## Use
 
-`/review` turns it on or off for the session. It is off by default. While it is on, pi shows what is pending, such as `review: 3 changes in 2 files`. `ctrl+alt+r` opens the pane at the first change.
+`/review` turns it on or off for the session. It is off by default. While it is on, pi shows what is pending, such as `review: 3 changes in 2 files`, and a box above the chat input lists the files with the lines added and removed. `ctrl+alt+r` opens the pane at the first change; in fullscreen mode, clicking a file in the box opens it there.
 
 | Key (review pane only) | Action |
 |---|---|

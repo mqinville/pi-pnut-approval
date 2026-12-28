@@ -10,6 +10,7 @@ import { temp, until } from "./helpers.ts";
 
 process.env.PI_CODING_AGENT_DIR = temp();
 const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
+const { visibleWidth } = await import("@earendil-works/pi-tui");
 const pi = await import("@earendil-works/pi-coding-agent");
 const { default: extension, panes } = await import("../src/index.ts");
 
@@ -33,6 +34,8 @@ async function setup() {
 	const statuses: Record<string, string | undefined> = {};
 	const said: string[] = [];
 	const answers: string[] = [];
+	const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text };
+	let box: any;
 	const loader = new pi.DefaultResourceLoader({
 		cwd,
 		agentDir: cwd,
@@ -52,6 +55,7 @@ async function setup() {
 	const ui: any = {
 		notify: (text: string) => said.push(text),
 		setStatus: (key: string, text?: string) => (statuses[key] = text),
+		setWidget: (_key: string, make?: (tui: any, theme: any) => any) => (box = make?.({ requestRender() {} }, theme)),
 		select: async () => answers.shift(),
 	};
 	await session.bindExtensions({ uiContext: new Proxy(ui, { get: (it, key) => it[key] ?? (() => {}) }), mode: "tui" } as any);
@@ -78,7 +82,10 @@ async function setup() {
 		said,
 		answers,
 		ask,
+		socketPath,
 		status: () => statuses.review,
+		box: (width = 60): string[] => box?.render(width) ?? [],
+		click: (y: number) => box.handleMouse({ type: "click", button: "left", y }),
 		get: () => readFileSync(file, "utf8"),
 		put: (text: string) => writeFileSync(file, text),
 		act: async (action: string, more: object = {}) => {
@@ -199,5 +206,37 @@ test("parallel calls that create, rewrite and edit one file are one reviewed fil
 	assert.equal(t.get(), "one\nthree\n");
 	assert.equal((await t.act("reject")).missing, true);
 	assert.ok(!existsSync(t.file));
+	t.session.dispose();
+});
+
+test("the box above the input lists files with the lines added and removed", async () => {
+	const t = await setup();
+	t.put(lines(1, 9));
+	await t.session.prompt("/review");
+	assert.deepEqual(t.box(), []);
+	t.faux.setResponses([
+		calls(edit("line 3\n", "three\nand more\n"), edit("line 7\n", ""), fauxToolCall("write", { path: "src/b.txt", content: "b\n" })),
+		fauxAssistantMessage("done"),
+	]);
+	await t.session.prompt("go");
+	const box = t.box();
+	assert.match(box[0], /^╭─ Review 2 files ─+ \+3 −2 ─╮$/);
+	assert.match(box[1], /^│ a\.txt +2 changes  \+2 −2 │$/);
+	assert.match(box[2], /^│ src\/b\.txt +new, 1 change  \+1 −0 │$/);
+	assert.match(box[3], /ctrl\+alt\+r to review ─╯$/);
+	for (const width of [24, 33, 60, 200]) for (const line of t.box(width)) assert.equal(visibleWidth(line), width);
+
+	// A click opens the review at that file, once Neovim is there.
+	const got: any[] = [];
+	t.click(2);
+	const socket = connect(t.socketPath, () => {}).on("data", (data) => got.push(...String(data).trim().split("\n").map((line) => JSON.parse(line))));
+	await until("open", () => got.some((it) => it.t === "open" && it.path === join(t.cwd, "src/b.txt")));
+	socket.end();
+
+	await t.act("reject", { scope: "file" });
+	assert.equal(t.box().length, 3);
+	t.answers.push("Keep all");
+	await t.session.prompt("/review");
+	assert.deepEqual(t.box(), []);
 	t.session.dispose();
 });

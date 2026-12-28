@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { ReviewBox } from "./box.ts";
 import { label } from "./notes.ts";
 import { find, hidePane, openPane, type PaneRef, paneExists, showPane, unavailable } from "./rex.ts";
 import { type ActRequest, Review } from "./review.ts";
@@ -39,7 +40,9 @@ class Session {
 	private readonly ctx: ExtensionContext;
 	private tracked = false;
 	private launched = false;
-	private openWhenConnected = false;
+	/** The message for a pane that is still starting. */
+	private openWhenConnected?: object;
+	private redrawBox?: () => void;
 	private ended = false;
 	private closing?: (stays: boolean) => void;
 	private queue: Promise<unknown> = Promise.resolve();
@@ -55,8 +58,8 @@ class Session {
 			(message) => this.handle(message),
 			() => {
 				this.server.send(this.state());
-				if (this.openWhenConnected) this.server.send({ t: "open" });
-				this.openWhenConnected = false;
+				if (this.openWhenConnected) this.server.send(this.openWhenConnected);
+				this.openWhenConnected = undefined;
 			},
 		);
 	}
@@ -124,14 +127,34 @@ class Session {
 		return `${plural(files.reduce((sum, it) => sum + it.changes, 0), "change")} in ${plural(files.length, "file")}`;
 	}
 
+	private files() {
+		return this.review.pending().map((it) => ({ ...it, label: label(it.path, this.ctx.cwd) }));
+	}
+
 	private state() {
-		return { t: "state", files: this.review.pending().map((it) => ({ ...it, label: label(it.path, this.ctx.cwd) })) };
+		return { t: "state", files: this.files() };
+	}
+
+	/** The box above the chat input, while something is pending. */
+	private showBox(some: boolean): void {
+		if (this.ctx.mode !== "tui") return;
+		if (some && this.redrawBox) return this.redrawBox();
+		if (!some && !this.redrawBox) return;
+		this.redrawBox = undefined;
+		if (!some) return this.ctx.ui.setWidget("review", undefined);
+		this.redrawBox = () => {};
+		this.ctx.ui.setWidget("review", (tui, theme) => {
+			this.redrawBox = () => tui.requestRender();
+			const open = (path?: string) => void this.open(path).catch((error) => this.ctx.ui.notify(`Review: ${messageOf(error)}`, "error"));
+			return new ReviewBox(() => this.files(), theme, `${SHORTCUT} to review`, open);
+		});
 	}
 
 	private changed(): void {
 		if (this.ended) return;
 		const some = this.review.pending().length > 0;
 		this.ctx.ui.setStatus("review", some ? `review: ${this.count()}` : this.review.on ? "review: on" : undefined);
+		this.showBox(some);
 		this.server.send(this.state());
 		if (some && this.review.on && !this.launched && this.ctx.mode === "tui" && !panes.unavailable()) {
 			this.launched = true;
@@ -157,15 +180,17 @@ class Session {
 		return run;
 	}
 
-	async open(): Promise<void> {
+	/** Open the pane at the first change, or at the first one of a file. */
+	async open(path?: string): Promise<void> {
 		if (!this.review.pending().length) return this.ctx.ui.notify(this.review.on ? "Nothing to review." : "Review is off. /review turns it on.", "info");
 		const problem = panes.unavailable();
 		if (problem) return this.ctx.ui.notify(`The review can't open: ${problem}.`, "error");
 		await this.server.start();
 		this.launched = true;
 		const pane = await this.ensurePane();
-		if (this.server.isConnected) this.server.send({ t: "open" });
-		else this.openWhenConnected = true;
+		const message = { t: "open", path };
+		if (this.server.isConnected) this.server.send(message);
+		else this.openWhenConnected = message;
 		await panes.show(pane.layer);
 	}
 

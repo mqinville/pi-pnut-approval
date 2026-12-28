@@ -121,7 +121,7 @@ test("a link and its target are one file", async () => {
 	symlinkSync(t.file, join(t.root, "link"));
 	await t.edit("a\n", "b\n", "link");
 	await t.edit("b\n", "c\n");
-	assert.deepEqual(t.review.pending(), [{ path: t.file, changes: 1 }]);
+	assert.deepEqual(t.review.pending(), [{ path: t.file, changes: 1, added: 1, removed: 1, created: false }]);
 	await t.act("reject");
 	assert.equal(t.get(), "a\n");
 	assert.equal(t.get(join(t.root, "link")), "a\n");

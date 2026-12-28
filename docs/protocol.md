@@ -14,13 +14,18 @@ pi (TypeScript, `src/`) owns the review. Neovim (Lua, `nvim/review.lua`) shows i
 
 | Field | Meaning |
 | --- | --- |
-| `base` | The baseline: what the file would be with every pending change rejected. `null` if the agent created the file. |
+| `base` | The baseline: what the file would be with every pending change rejected. |
 | `last` | The content pi last saw on disk. |
-| `mine` | Parts of the baseline where an edit of yours overlaps a pending change, with your text. Rejecting leaves that text. |
+| `changes` | The pending changes: which lines of `base` became which lines of `last`. |
+| `mine`, in a change | Your text, where an edit of yours overlaps the change. Rejecting leaves that text. |
+| `created` | The agent created the file. It is one change, and rejecting it deletes the file. |
 
-The pending changes are `diff(base, last)`. When the file on disk differs from `last`, someone other than the agent's
+An edit by the agent is added to `changes`. When the file on disk differs from `last`, someone other than the agent's
 tools edited it. That edit goes into `base` as well, so it is not reviewed and survives a reject. If it overlaps a
-pending change it goes into `mine`.
+pending change it goes into that change's `mine`.
+
+The changes are carried along with each edit. Comparing `base` with the file again could pair the lines differently and
+show a line of yours as the agent's.
 
 The state is saved in `artifacts/<session id>/review/state.json` beside the pi session. It belongs to the files on
 disk, not to a branch of the conversation, so `/tree` does not change it.
@@ -53,7 +58,7 @@ A change is `{start, count, old, mine}`: `count` lines from `start` (0-based) re
 
 ## Stale views
 
-`token` is a hash of `base`, `mine`, the disk content and the unsaved text. pi computes it again for an `act`, from the
+`token` is a hash of `base`, `changes`, the disk content and the unsaved text. pi computes it again for an `act`, from the
 file as it is at that moment. If it differs, nothing is done, the reply is `stale` and Neovim refreshes. Neovim itself
 refuses when the buffer changed since it was last drawn.
 
@@ -63,4 +68,5 @@ refuses when the buffer changed since it was last drawn.
 change also saves the buffer, without running format-on-save.
 
 When the file changes on disk while the buffer has unsaved changes, Neovim reloads it and puts the unsaved changes back
-with a three-way merge. Where the two overlap, the buffer keeps your text, still unsaved, and you get a warning.
+with a three-way merge. Where the two overlap, the buffer keeps your text, still unsaved, and you get a warning. Undo
+then goes back to the reloaded file at most, so it never takes back an edit of the agent.

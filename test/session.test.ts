@@ -269,7 +269,9 @@ test("the box above the input lists files with the lines added and removed", asy
 	await t.session.prompt("/review");
 	assert.deepEqual(t.box(), []);
 	t.faux.setResponses([
-		calls(edit("line 3\n", "three\nand more\n"), edit("line 7\n", ""), fauxToolCall("write", { path: "src/b.txt", content: "b\n" })),
+		// The assertions and the click below depend on the order the files enter the review.
+		calls(edit("line 3\n", "three\nand more\n"), edit("line 7\n", "")),
+		calls(fauxToolCall("write", { path: "src/b.txt", content: "b\n" })),
 		fauxAssistantMessage("done"),
 	]);
 	await t.session.prompt("go");

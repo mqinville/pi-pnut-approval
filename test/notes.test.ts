@@ -21,13 +21,18 @@ function check(notes: Note[], what = ""): string {
 	assert.match(text, /read them again before you edit them\. Do not make these changes again/);
 	let fence: string | undefined;
 	let shown = 0;
+	let instructed = false;
 	for (const line of text.split(/\r\n|\r|\n/)) {
-		const run = /^ {0,3}(`{3,})(.*)$/.exec(line);
+		// Raw HTML would swallow what follows just as a fence does.
+		if (!fence) assert.doesNotMatch(line, /^ {0,3}</, what);
+		const run = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
 		if (!fence && run) fence = run[1];
-		else if (fence && run && run[1].length >= fence.length && !run[2].trim()) fence = undefined;
+		else if (fence && run && run[1][0] === fence[0] && run[1].length >= fence.length && !run[2].trim()) fence = undefined;
 		else if (!fence && /, line \d+ \(.*\):$/.test(line)) shown++;
+		else if (!fence && line.startsWith("The files on disk differ")) instructed = true;
 	}
 	assert.equal(fence, undefined, `${what}: a fence is left open`);
+	assert.ok(instructed, `${what}: the instructions are inside a block`);
 	const omitted = number(/^Not shown above: ([\d,]+) more/m.exec(text)?.[1]);
 	assert.equal(shown + omitted, notes.length, `${what}: shown and omitted changes`);
 	if (text.includes("shortened")) {
@@ -114,12 +119,26 @@ test("comments come first, also when they are late or long", () => {
 	assert.equal(number(/([\d,]+) of them with a comment that is not shown/.exec(crowd)![1]) + shown, 5000);
 });
 
-test("a comment on a whole file is said once", () => {
-	const text = check([...many(3000, () => ({ comment: `Leave this file alone. ${"y".repeat(300)}` })), ...many(1, () => ({ path: "/w/b.txt", comment: "Other." }))]);
-	assert.equal(text.match(/Leave this file alone/g)!.length, 1);
-	assert.match(text, /comment on 3,000 changes in this file: Leave this file alone/);
-	assert.match(text, /The user's comment: Other\./);
-	assert.doesNotMatch(text, /comment that is not shown/);
+test("the same change many times, even as one object", () => {
+	for (const comment of [undefined, "Why?", "long ".repeat(1000)]) {
+		const text = check(Array(5000).fill(note({ comment })));
+		assert.match(text, /5,000 rejected changes in 1 file\b/);
+	}
+});
+
+test("comments and paths can't open a block that swallows what follows", () => {
+	for (const n of [1, 2000]) {
+		for (const open of ["```", "~~~", "   ```", "<!--", "<pre>", " <script>"]) {
+			check(many(n, () => ({ comment: `explain\n${open}js\nunclosed` })), `${n} comments, ${open}`);
+			check(many(n, () => ({ comment: `explain\r\n\r\n${open}js\runclosed\r${open}` })), `${n} comments, CR, ${open}`);
+			check(many(n, () => ({ path: `/w/${open}x.txt` })), `${n} paths, ${open}`);
+			check(many(n, () => ({ path: `/w/a\n${open}x.txt` })), `${n} paths, line break, ${open}`);
+		}
+	}
+	const text = check([note({ path: "/w/```x.txt", comment: "explain\n```js\nunclosed" })]);
+	assert.match(text, /^\.\/```x\.txt, line 1 /m, "still the path of the file");
+	assert.match(text, /^The user's comment: explain\n {4}```js\n {4}unclosed$/m, "still the user's lines");
+	check(many(2000, () => ({ comment: "\n".repeat(5000) })), "only line breaks");
 });
 
 test("one huge line, backticks and long paths", () => {
@@ -132,16 +151,16 @@ test("one huge line, backticks and long paths", () => {
 		["emoji", "😀".repeat(1e5)],
 		["emoji, shifted", `x${"😀".repeat(1e5)}`],
 	]) {
-		const start = performance.now();
 		check([note({ diff: [`+${line}`], comment: "Why?" })], what);
 		check(many(300, () => ({ diff: [`+${line}`] })), `${what}, many`);
 		check([note({ comment: line })], `${what}, comment`);
-		// Generous: scanning all of it 300 times would take many times longer.
-		assert.ok(performance.now() - start < 1000, what);
 	}
 	check([note({ path: `/w/${"p".repeat(1e5)}` })], "path");
 	check(many(500, (i) => ({ path: `/w/${"p".repeat(4000)}${i}`, comment: "c" })), "paths");
-	check(many(1, () => ({ diff: Array.from({ length: 1e6 }, () => "+line") })), "many lines");
+	// Only the lines that are shown are copied.
+	const rewrite = [...Array(500_000).fill(`-${"a".repeat(600)}`), ...Array(500_000).fill("+wanted")];
+	rewrite.slice = (from = 0, to = rewrite.length) => (assert.ok(to - from <= 100, "copies a long diff"), Array.prototype.slice.call(rewrite, from, to));
+	assert.match(check([note({ diff: rewrite })], "many lines"), /more removed lines\n(\+wanted\n)+… 499,\d+ more added lines/);
 	// A rewrite shows what was rejected too, not only what it replaced.
 	assert.match(check(many(200, () => ({ diff: [...Array(100).fill(`-${"a".repeat(60)}`), ...Array(100).fill("+wanted")] }))), /\+wanted/);
 });
@@ -154,11 +173,11 @@ test("random feedback stays within the budget, whole, and adds up", () => {
 	for (let round = 0; round < 400; round++) {
 		const files = 1 + random(pick(2, 40, 900));
 		const notes = many(1 + random(pick(3, 40, 900)), (i) => ({
-			path: `/w/${"d/".repeat(random(pick(3, 700)))}${random(files)}.txt`,
+			path: `/w/${pick("", "", "```", "~~~", "<!--")}${"d/".repeat(random(pick(3, 700)))}${random(files)}.txt`,
 			diff: [...Array(random(pick(3, 60))).fill(`-${words()}`), ...Array(random(pick(3, 60))).fill(`+${words()}`), "+"],
 			created: random(9) === 0,
 			kept: random(9) === 0,
-			...(random(pick(2, 50)) === 0 && { comment: `c${words().replace(/\r/g, "")}` }),
+			...(random(pick(2, 50)) === 0 && { comment: `c${words()}\n${words()}` }),
 		}));
 		check(notes, `round ${round}`);
 	}

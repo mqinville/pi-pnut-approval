@@ -77,14 +77,18 @@ message says that it is shortened and how many changes in how many files there a
 
 1. Comments, up to 8,000 characters with their headings, wherever they are in the order. If they don't fit, long ones are
    cut to the same length. If that is not enough, the latest are kept and the message counts the changes whose comment is
-   missing. A comment on several changes of a file, as when a whole file is rejected, is told once.
-2. Diffs: of the changes with a comment, then of the first change of every file, then of the others in order. Lines are
+   missing.
+2. Diffs: of the changes with a comment, then of the last change of every file, then of the others in order. Lines are
    cut at 500 characters, and long diffs show the start of both the removed and the added lines.
 3. What is not shown, up to 2,500 characters: the number of changes per file and whether they were undone, deleted, or kept
-   as the user's version. Files that are not named above come first. Files that don't fit are counted, and the agent is
-   told to read any file again before editing it. Paths over 500 characters lose their start.
+   as the user's version. Files that don't fit are counted, and the agent is told to read any file again before editing it.
+   Paths over 500 characters lose their start.
 
-The changes that are shown stay in the order in which they were rejected. Whatever is cut says how much is missing.
+The changes that are shown stay in the order in which they were rejected. Text that is cut says how much is missing.
+
+No text can open a Markdown block that swallows the rest of the message: a fence is longer than any run of backticks in
+its diff, further lines of a comment are indented by four spaces, line breaks in a path become spaces, and a path that
+starts with a backtick, `~` or `<` gets `./` in front.
 
 ## Unsaved changes
 

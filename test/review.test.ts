@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type Action, Review, sha, type View } from "../src/review.ts";
+import { type Action, moveState, Review, sha, type View } from "../src/review.ts";
 import { trackedTools } from "../src/tools.ts";
 import { temp, until } from "./helpers.ts";
 
@@ -548,6 +548,107 @@ test("a broken state file that can't be put aside is not overwritten", async () 
 	review.save();
 	assert.equal(t.get(`${state}.bad`), "{");
 	assert.equal(t.open().on, true);
+});
+
+/** Things that may be in the way of the review's files: links, and folders. `intact` checks that nothing touched them. */
+function obstacles(root: string) {
+	const innocent = join(root, "innocent.txt");
+	const text = '{"on":true,"files":[]}';
+	writeFileSync(innocent, text);
+	chmodSync(innocent, 0o644);
+	const untouched = () => {
+		assert.equal(readFileSync(innocent, "utf8"), text);
+		assert.equal(statSync(innocent).mode & 0o777, 0o644);
+	};
+	const linkTo = (target: string) => ({
+		put: (place: string) => symlinkSync(target, place),
+		intact: (place: string) => (assert.equal(readlinkSync(place), target), untouched()),
+	});
+	return {
+		link: linkTo(innocent),
+		"broken link": linkTo(join(root, "nowhere.txt")),
+		folder: {
+			put: (place: string) => (mkdirSync(place), chmodSync(place, 0o755), writeFileSync(join(place, "inside.txt"), "x")),
+			intact: (place: string) => {
+				assert.equal(statSync(place).mode & 0o777, 0o755);
+				assert.deepEqual(readdirSync(place), ["inside.txt"]);
+			},
+		},
+	};
+}
+
+for (const name of ["state.json", "state.json.new"]) {
+	test(`${name} that is a link or a folder is left alone, and nothing is saved`, () => {
+		for (const kind of ["link", "broken link", "folder"] as const) {
+			const t = setup();
+			const dir = join(t.root, "state");
+			const place = join(dir, name);
+			mkdirSync(dir);
+			const obstacle = obstacles(t.root)[kind];
+			obstacle.put(place);
+			const review = t.open();
+			assert.equal(review.on, false, `${kind}: not read`);
+			for (const on of [true, false]) {
+				review.on = on;
+				review.save();
+				assert.match(t.warnings.at(-1)!, /not saved.*not a file of the review/, kind);
+				obstacle.intact(place);
+				assert.deepEqual(readdirSync(dir), [name], kind);
+			}
+			assert.ok(!existsSync(join(t.root, "nowhere.txt")));
+
+			// Also when it got there later.
+			rmSync(place, { recursive: true });
+			review.on = true;
+			review.save();
+			assert.equal(t.open().on, true, kind);
+			rmSync(place, { recursive: true, force: true });
+			obstacle.put(place);
+			review.save();
+			assert.match(t.warnings.at(-1)!, /not saved/);
+			obstacle.intact(place);
+		}
+	});
+}
+
+test("a fork leaves a link or a folder in the place of the state alone", () => {
+	for (const kind of ["link", "broken link", "folder"] as const) {
+		for (const side of ["from", "to"]) {
+			const root = temp();
+			const [from, to] = [join(root, "from"), join(root, "to")];
+			mkdirSync(from);
+			mkdirSync(to);
+			writeFileSync(join(from, side === "from" ? "other.txt" : "state.json"), "{}");
+			const obstacle = obstacles(root)[kind];
+			const place = join(root, side, "state.json");
+			obstacle.put(place);
+			moveState(from, to);
+			obstacle.intact(place);
+			if (side === "from") assert.deepEqual(readdirSync(to), [], kind);
+			else assert.equal(readFileSync(join(from, "state.json"), "utf8"), "{}", kind);
+		}
+	}
+});
+
+test("the state is private, whatever an earlier file allowed, and another name of a file keeps its permissions", () => {
+	const t = setup();
+	const state = join(t.root, "state", "state.json");
+	mkdirSync(join(t.root, "state"));
+	writeFileSync(`${state}.new`, "left by a crash");
+	chmodSync(`${state}.new`, 0o644);
+	t.review.save();
+	assert.equal(statSync(state).mode & 0o777, 0o600);
+	assert.equal(t.open().on, true);
+
+	const innocent = join(t.root, "innocent.txt");
+	writeFileSync(innocent, "{");
+	chmodSync(innocent, 0o644);
+	rmSync(state);
+	linkSync(innocent, state);
+	t.open();
+	assert.equal(t.get(`${state}.bad`), "{");
+	assert.equal(statSync(innocent).mode & 0o777, 0o644);
+	assert.equal(t.get(innocent), "{");
 });
 
 test("a file that an editor is saving right now is not taken for missing or cut short", async () => {

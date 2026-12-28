@@ -62,6 +62,30 @@ A change is `{start, count, old, mine}`: `count` lines from `start` (0-based) re
 file as it is at that moment. If it differs, nothing is done, the reply is `stale` and Neovim refreshes. Neovim itself
 refuses when the buffer changed since it was last drawn.
 
+## Telling the agent
+
+Rejections wait until a request to the model happens anyway: the next step of a running turn, or the next message of the
+user. They never start a turn. The message is kept until it is seen in the session, and otherwise sent again together
+with what was rejected since. The saved review holds the full rejections; only the message is shortened.
+
+The message has at most **16,000 characters** (UTF-16 code units, as in `String.length`), however much was rejected. That
+includes the introduction, headings, paths, comments, diffs, their fences and the closing instruction to read the files
+again. The numbers are at the top of `src/notes.ts`.
+
+If everything fits, every change is told with its path, line, outcome, diff (the first 40 lines) and comment. If not, the
+message says that it is shortened and how many changes in how many files there are in all, and the room goes to:
+
+1. Comments, up to 8,000 characters with their headings, wherever they are in the order. If they don't fit, long ones are
+   cut to the same length. If that is not enough, the latest are kept and the message counts the changes whose comment is
+   missing. A comment on several changes of a file, as when a whole file is rejected, is told once.
+2. Diffs: of the changes with a comment, then of the first change of every file, then of the others in order. Lines are
+   cut at 500 characters, and long diffs show the start of both the removed and the added lines.
+3. What is not shown, up to 2,500 characters: the number of changes per file and whether they were undone, deleted, or kept
+   as the user's version. Files that are not named above come first. Files that don't fit are counted, and the agent is
+   told to read any file again before editing it. Paths over 500 characters lose their start.
+
+The changes that are shown stay in the order in which they were rejected. Whatever is cut says how much is missing.
+
 ## Unsaved changes
 
 `text` in an `act` is treated as an edit of yours made just before the action, and pi writes the result. So resolving a

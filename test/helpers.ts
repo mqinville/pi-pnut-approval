@@ -1,8 +1,18 @@
-import { mkdtempSync, realpathSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export const temp = () => realpathSync(mkdtempSync(join(tmpdir(), "pnut-test-")));
+// After test hooks have closed the panes and sessions, remove only fixtures this process created.
+const fixtures: string[] = [];
+process.once("exit", () => {
+	for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
+});
+
+export function temp(): string {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pnut-test-")));
+	fixtures.push(dir);
+	return dir;
+}
 
 export async function until(what: string, check: () => unknown, ms = 5000): Promise<void> {
 	const end = Date.now() + ms;

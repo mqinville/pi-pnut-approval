@@ -51,6 +51,8 @@ is saved over the old file. The same goes for a link, a folder or a file of anot
   that have begun, checks, and switches off in the same synchronous step. So an edit is either recorded with review on,
   or made after it went off. If something is left, review stays on and says so.
 - Rejecting leaves files alone that have unsaved text in the pane, see "Unsaved text and Undo all".
+- If writing a file fails halfway, pi puts the old text back. If that fails too, what is missing counts as an edit of the
+  agent, so rejecting still restores it.
 - A pending file that can't be read is not settled. The exception is Keep all, if it was already unreadable when `/review`
   asked: keeping it does not touch it, and otherwise review could never go off.
 - Baselines of missing files are dropped when review goes off.

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
@@ -456,6 +457,47 @@ test("more rejections than a call can have arguments are told, and told again", 
 	const { content } = t.review.take(t.root, () => false)!;
 	assert.match(content, /200,001 rejected changes in 2 files/);
 	assert.equal(t.review.take(t.root, () => false)!.content, content);
+});
+
+test("a write that fails halfway while settling does not take the user's text along", async ({ mock }) => {
+	const text = lines(1, 50);
+	for (const again of [true, false]) {
+		const t = setup();
+		t.put(text);
+		await t.write("agent\n");
+		// The disk is full: some of it is written. `again`: also when the old text is put back.
+		const { writeFileSync: original } = fs;
+		let left = again ? 2 : 1;
+		const spy = mock.method(fs, "writeFileSync", (path: string, data: string, ...more: any[]) => {
+			if (path !== t.file || !left) return original(path, data, ...more);
+			left--;
+			original(path, data.slice(0, 3));
+			throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+		});
+		syncBuiltinESMExports();
+		try {
+			assert.equal((await t.review.settleAll("reject", t.review.snapshot())).failed.length, 1);
+		} finally {
+			spy.mock.restore();
+			syncBuiltinESMExports();
+		}
+		assert.equal(t.get(), again ? "age" : "agent\n");
+		assert.equal(t.count(t.open()), "1");
+		assert.equal(t.review.notes.length, 0);
+		const { kept, failed } = await t.review.settleAll("reject", t.review.snapshot());
+		assert.deepEqual([kept, failed], [[], []]);
+		assert.equal(t.get(), text);
+	}
+});
+
+test("half a character in the agent's text is not taken for an edit of the user", async () => {
+	const t = setup();
+	t.put("keep\nold\n");
+	await t.edit("old", "new \ud83d");
+	assert.equal(t.get(), "keep\nnew \ufffd\n");
+	assert.equal((await t.review.view(t.file, undefined)).changes[0].mine, false);
+	assert.equal((await t.act("reject")).kept, false);
+	assert.equal(t.get(), "keep\nold\n");
 });
 
 test("everything survives a reload", async () => {

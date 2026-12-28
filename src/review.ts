@@ -265,7 +265,9 @@ export class Review {
 		return this.on ? this.track(this.reviewed(path, content)) : writeFile(path, content, "utf-8");
 	}
 
-	private async reviewed(path: string, content: string): Promise<void> {
+	private async reviewed(path: string, text: string): Promise<void> {
+		// Half a surrogate pair is written as U+FFFD, and that would read as an edit of the user.
+		const content = text.toWellFormed();
 		const key = canonical(path);
 		const known = this.files.get(key);
 		let before: string | null | undefined;
@@ -360,12 +362,36 @@ export class Review {
 		const now = which === "every" ? settleEvery(rec, action) : settle(rec, which, action);
 		const content = now ? now.last.join("") : null;
 		if (content === null) unlinkSync(path);
-		else if (content !== disk) writeFileSync(path, content, "utf-8");
+		else if (content !== disk) this.replace(path, disk, content);
 		this.keep(path, now);
 		for (const note of notes) this.notes.push(note);
 		this.save();
 		this.changed();
 		return { ok: true, ...(content === null ? { missing: true } : { disk: content }), kept: notes.some((it) => it.kept) };
+	}
+
+	/** Write a file. If that fails halfway, on a full disk for example, put the old text back, or at least keep it recoverable. */
+	private replace(path: string, disk: string, content: string): void {
+		try {
+			writeFileSync(path, content, "utf-8");
+		} catch (error) {
+			const now = () => {
+				try {
+					return read(path);
+				} catch {}
+			};
+			try {
+				if (now() !== disk) writeFileSync(path, disk, "utf-8");
+			} catch {}
+			const [known, left] = [this.files.get(path), now()];
+			if (known && left != null && left !== disk) {
+				// The user did not take out what is missing now, so rejecting still brings it back.
+				this.keep(path, record(known, split(disk), split(left)));
+				this.save();
+				this.changed();
+			}
+			throw error;
+		}
 	}
 
 	/** Take what others did to the files into the review, so that a question about it counts what is there. */

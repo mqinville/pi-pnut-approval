@@ -44,12 +44,26 @@ local function hunks(x, y)
   return out
 end
 
+--- Lines with their newlines, so that a missing one at the end is a difference like any other.
+local function pieces(text)
+  local out = {}
+  for line in text:gmatch("[^\n]*\n?") do
+    if line ~= "" then out[#out + 1] = line end
+  end
+  return out
+end
+
+--- The same lines for a comparison, which adds the newlines itself.
+local function plain(lines)
+  return vim.tbl_map(function(line) return line:sub(-1) == "\n" and line:sub(1, -2) or line .. "\1" end, lines)
+end
+
 --- Three-way merge. Where both sides changed the same lines, mine wins; the second result says whether that happened.
 function M.merge(base, mine, theirs)
-  local b, m, t = vim.split(base, "\n"), vim.split(mine, "\n"), vim.split(theirs, "\n")
+  local b, m, t = pieces(base), pieces(mine), pieces(theirs)
   local items = {}
-  for _, h in ipairs(hunks(b, m)) do items[#items + 1] = { h[1], h[2], h, nil } end
-  for _, h in ipairs(hunks(b, t)) do items[#items + 1] = { h[1], h[2], nil, h } end
+  for _, h in ipairs(hunks(plain(b), plain(m))) do items[#items + 1] = { h[1], h[2], h, nil } end
+  for _, h in ipairs(hunks(plain(b), plain(t))) do items[#items + 1] = { h[1], h[2], nil, h } end
   table.sort(items, function(p, q)
     if p[1] ~= q[1] then return p[1] < q[1] end
     if p[2] ~= q[2] then return p[2] < q[2] end
@@ -79,7 +93,10 @@ function M.merge(base, mine, theirs)
     at = g.to
   end
   vim.list_extend(out, b, at + 1, #b)
-  return table.concat(out, "\n"), conflict
+  for i = 1, #out - 1 do
+    if out[i]:sub(-1) ~= "\n" then out[i] = out[i] .. "\n" end
+  end
+  return table.concat(out), conflict
 end
 
 --- Replace the buffer's text, touching only the lines that differ.
@@ -226,16 +243,21 @@ end
 -- ---- Keeping up with the file ---------------------------------------------------------------------------------
 
 --- The file changed on disk: load it, and put unsaved changes back on top. Returns true if that worked.
-local function sync(buf, disk)
+--- `undoable` is for what the user did here. Otherwise undo stops at this point: it must not take back an edit of the
+--- agent, only the unsaved changes that were put back.
+local function sync(buf, disk, undoable)
   local st = M.bufs[buf]
   local win = vim.fn.bufwinid(buf)
   if win == -1 then return false end
   local mine, base = serialize(buf), st.disk
   local before = api.nvim_buf_get_lines(buf, 0, -1, false)
   local view = api.nvim_win_call(win, vim.fn.winsaveview)
+  local undoreload = vim.o.undoreload
+  if not undoable then vim.o.undoreload = 0 end
   st.syncing = true
   local ok, err = pcall(api.nvim_win_call, win, function() vim.cmd("silent keepalt keepjumps edit!") end)
   st.syncing = false
+  vim.o.undoreload = undoreload
   local loaded = serialize(buf)
   if not ok and loaded == mine then
     notify(("Could not reload %s: %s"):format(st.path, err), "ERROR")
@@ -244,7 +266,11 @@ local function sync(buf, disk)
   st.disk = loaded
   if mine ~= base and mine ~= loaded then
     local merged, conflict = M.merge(base, mine, loaded)
-    if merged ~= loaded then set_text(buf, merged) end
+    if merged ~= loaded then
+      -- Its own undo step.
+      vim.bo[buf].undolevels = vim.bo[buf].undolevels
+      set_text(buf, merged)
+    end
     if conflict then
       notify("The file changed on disk where you have unsaved changes. The buffer keeps your text; saving it replaces what is on disk there.", "WARN")
     end
@@ -317,6 +343,8 @@ end
 
 local function watch(buf, path)
   M.bufs[buf] = { path = path, disk = serialize(buf), changes = {} }
+  -- Every reload goes through sync().
+  vim.bo[buf].autoread = false
   local timer = uv.new_timer()
   local on = function(events, callback) api.nvim_create_autocmd(events, { group = group, buffer = buf, callback = callback }) end
   on({ "TextChanged", "TextChangedI", "TextChangedP" }, function()
@@ -426,7 +454,7 @@ function M.act(action, scope, comment, shown)
     -- pi has written the unsaved text too. Anything typed since then is merged on top.
     local dirty = text ~= st.disk
     st.disk = text
-    if dirty or reply.disk ~= text then sync(buf, reply.disk) end
+    if dirty or reply.disk ~= text then sync(buf, reply.disk, true) end
     M.refresh(buf, advance)
   end)
 end

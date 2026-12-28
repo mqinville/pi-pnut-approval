@@ -175,8 +175,31 @@ test("unsaved changes survive an agent edit and an action, and :w still works wi
 	await until("rejected and saved", () => t.get().endsWith("unsaved\nagain\n") && t.get().includes("line 3\n"));
 	await until("clean", async () => (await t.modified()) === false);
 	assert.equal(`${await t.buffer()}\n`, t.get());
+});
+
+test("undo takes back what the user did, not what the agent did", async () => {
+	const t = await setup({ "a.txt": lines(1, 9) });
+	await t.edit("line 3\n", "three\n");
+	await t.open();
+	await t.keys("Gomine<Esc>");
+	await t.edit("line 8\n", "eight\n");
+	await until("merged", async () => /eight\nline 9\nmine/.test(await t.buffer()));
 	await t.keys("u");
-	await until("undo works", async () => (await t.buffer()) !== t.get().trimEnd());
+	await until("undone", async () => (await t.buffer()) === t.get().trimEnd());
+	await t.keys("uuu");
+	assert.match(await t.buffer(), /eight/);
+	await t.keys("<C-r>");
+	await until("redone", async () => /eight\nline 9\nmine/.test(await t.buffer()));
+	await t.keys("u:doautocmd FocusGained | checktime<CR>");
+	await t.edit("line 5\n", "five\n");
+	await until("reloaded", async () => /five/.test(await t.buffer()));
+	await t.keys("uu");
+	assert.match(await t.buffer(), /five/, "a buffer without unsaved changes too");
+	await until("drawn", async () => (await t.drawn()) === "+3, +5, +8, -3 line 3, -5 line 5, -8 line 8");
+	await t.keys("3G rr");
+	await until("rejected", async () => /line 3/.test(await t.buffer()) && (await t.drawn()) === "+5, +8, -5 line 5, -8 line 8");
+	await t.keys("u");
+	await until("back, as the user's", async () => /three/.test(await t.buffer()) && (await t.modified()));
 });
 
 test("unsaved text where the agent edits: the buffer keeps it, with a warning", async () => {
@@ -277,5 +300,7 @@ test("merge: both sides, and mine where they overlap", async () => {
 	assert.deepEqual(await merge("a\nb\nc\n", "a\nB\nc\n", "a\nbb\nc\nd\n"), ["a\nB\nc\nd\n", true]);
 	assert.deepEqual(await merge("a\nb\n", "a\n", "a\nb\nc\n"), ["a\nc\n", false]);
 	assert.deepEqual(await merge("a\n", "a\nx", "a\nx"), ["a\nx", false]);
+	assert.deepEqual(await merge("x\n\n", "x\n", "x\n\nA\n"), ["x\nA\n", false]);
+	assert.deepEqual(await merge("a\nb\n", "a\nb\nc\n", "a\nb"), ["a\nb\nc\n", false]);
 	assert.deepEqual(await merge("", "mine\n", "theirs\n"), ["mine\n", true]);
 });

@@ -123,28 +123,50 @@ test("an agent edit that moves lines around does not claim the user's", () => {
 	assert.deepEqual(reject(rec, 1).last, text("c", "mine", "c"));
 });
 
+test("a missing newline at the end does not glue lines together", () => {
+	let rec = agent(["a\n", "b"], ["a\n", "b\n", "c\n"]);
+	rec = fold(rec, ["a\n", "b\n", "c\n", "mine\n"]);
+	assert.equal(reject(rec).last.join(""), "a\nb\nmine\n");
+	assert.equal(reject(rec).base.join(""), "a\nb\nmine\n");
+});
+
+test("files with more lines than a call can have arguments", () => {
+	const big = Array.from({ length: 300000 }, (_, i) => `${i}\n`);
+	let rec = agent(big, ["new\n", ...big]);
+	rec = fold(rec, [...rec.last, "mine\n"]);
+	assert.equal(reject(rec).last.length, big.length + 1);
+	assert.equal(agent([], big).changes.length, 1);
+});
+
 test("random histories: no line of the user is lost, and settling is exact", () => {
 	const { next, lines, edit } = random(7);
+	/** The baseline may have the newline that the last line of the file lacks. */
+	const bare = (x: string[]) => x.map((line) => line.replace(/\n$/, ""));
 	for (let i = 0; i < 20000; i++) {
-		const start = lines(14);
-		let rec = agent(start, edit(start));
+		/** The text, now and then without a newline at the end. */
+		const open = (x: string[]) => {
+			const text = x.map((line) => (line.endsWith("\n") ? line : `${line}\n`)).join("");
+			return next() < 0.3 ? text.slice(0, -1) : text;
+		};
+		const start = split(open(lines(14)));
+		let rec = agent(start, split(open(edit(start))));
 		let user = 0;
 		for (let step = 0; step < 6; step++) {
-			if (next() < 0.5) rec = record(rec, rec.last, edit(rec.last));
+			if (next() < 0.5) rec = record(rec, rec.last, split(open(edit(rec.last))));
 			else {
 				const at = Math.floor(next() * (rec.last.length + 1));
-				rec = fold(rec, [...rec.last.slice(0, at), `user${user++}\n`, ...rec.last.slice(at + Math.floor(next() * 2))]);
+				rec = fold(rec, split(open([...rec.last.slice(0, at), `user${user++}\n`, ...rec.last.slice(at + Math.floor(next() * 2))])));
 			}
 			// The changes describe exactly the difference between the baseline and the file.
 			let [a, c] = [0, 0];
 			for (const it of rec.changes) {
-				assert.deepEqual(rec.base.slice(a, it.a), rec.last.slice(c, it.c));
+				assert.deepEqual(bare(rec.base.slice(a, it.a)), bare(rec.last.slice(c, it.c)));
 				assert.ok(a === 0 || it.a > a, "separated");
 				[a, c] = [it.b, it.d];
 			}
-			assert.deepEqual(rec.base.slice(a), rec.last.slice(c));
+			assert.deepEqual(bare(rec.base.slice(a)), bare(rec.last.slice(c)));
 		}
-		const kept = rec.last.filter((line) => line.startsWith("user"));
+		const kept = rec.last.map((line) => line.trimEnd()).filter((line) => line.startsWith("user"));
 		while (rec.changes.length) {
 			const count = rec.changes.length;
 			// Never lost to a reject, unless it brings back an older version the agent had overwritten.
@@ -153,8 +175,9 @@ test("random histories: no line of the user is lost, and settling is exact", () 
 			rec = settle(rec, index, next() < 0.7 ? "reject" : "accept")!;
 			assert.equal(rec.changes.length, count - 1);
 			if (older) break;
-			for (const line of kept) assert.ok(rec.last.includes(line), `${line} lost`);
+			for (const line of kept) assert.ok(split(rec.last.join("")).some((it) => it.trimEnd() === line), `${line} lost`);
 		}
-		if (!rec.changes.length) assert.deepEqual(rec.base, rec.last);
+		if (!rec.changes.length) assert.deepEqual(bare(rec.base), bare(rec.last));
+		assert.ok(rec.last.slice(0, -1).every((line) => line.endsWith("\n")), "no glued lines");
 	}
 });

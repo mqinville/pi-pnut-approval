@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
@@ -75,7 +75,7 @@ function read(path: string): string | null {
 export class Review {
 	on = false;
 	pane?: PaneRef;
-	readonly files = new Map<string, Rec>();
+	readonly files: Map<string, Rec> = new Map();
 	/** Files that are missing for now. Their baseline is kept, in case the agent writes them again. */
 	private gone = new Set<string>();
 	/** Rejections the agent has not been told about. */
@@ -90,19 +90,21 @@ export class Review {
 		this.file = join(dir, "state.json");
 		this.changed = changed;
 		this.warn = warn;
-		let saved: any;
+		if (!existsSync(this.file)) return;
 		try {
-			saved = JSON.parse(readFileSync(this.file, "utf8"));
+			const saved = JSON.parse(readFileSync(this.file, "utf8"));
+			const files = saved.files.map(({ path, created, base, last, changes }: any) => [
+				path,
+				{ created, base: split(base), last: split(last), changes: changes.map((it: any) => ("mine" in it ? { ...it, mine: split(it.mine) } : it)) },
+			]);
+			this.files = new Map(files);
+			this.on = !!saved.on;
+			this.pane = saved.pane;
+			this.notes = saved.notes ?? [];
+			this.sent = saved.sent;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") warn(`Saved review not readable: ${(error as Error).message}`);
-			return;
-		}
-		this.on = saved.on;
-		this.pane = saved.pane;
-		this.notes = saved.notes;
-		this.sent = saved.sent;
-		for (const { path, created, base, last, changes } of saved.files) {
-			this.files.set(path, { created, base: split(base), last: split(last), changes: changes.map((it: any) => ("mine" in it ? { ...it, mine: split(it.mine) } : it)) });
+			warn(`The saved review can't be read, so it starts empty: ${(error as Error).message}. The old one is in ${this.file}.bad`);
+			renameSync(this.file, `${this.file}.bad`);
 		}
 	}
 
@@ -147,7 +149,12 @@ export class Review {
 		} catch {
 			// Not reviewable: pi's tool writes it, or reports what is wrong.
 		}
-		if (before !== undefined || known) {
+		if (before === undefined) {
+			// Its baseline is no use any more: going back to it would skip what is there now.
+			if (known) this.warn(`${path} can't be read as text any more, so its changes are no longer reviewed.`);
+			this.files.delete(key);
+			this.save();
+		} else {
 			this.keep(key, record(known, before == null ? null : split(before), split(content)));
 			this.gone.delete(key);
 			// Before the write: if pi dies in between, the difference reads as an edit of the user, and none of it is lost.
@@ -156,7 +163,12 @@ export class Review {
 		try {
 			writeFileSync(path, content, "utf-8");
 		} catch (error) {
-			this.keep(key, known);
+			// A write that failed halfway, on a full disk for example, can still be rejected.
+			let now = before;
+			try {
+				now = read(key);
+			} catch {}
+			this.keep(key, before === undefined || now == null || now === before ? known : record(known, before === null ? null : split(before), split(now)));
 			this.save();
 			throw error;
 		} finally {
@@ -243,7 +255,9 @@ export class Review {
 					if (disk === null) this.keep(path, undefined);
 					else if (this.settle(path, rec, disk, rec.changes.map((_, i) => i), action).kept) kept.push(path);
 				} catch (error) {
-					failed.push(`${path}: ${(error as Error).message}`);
+					// Keeping a file as it is does not need to read it.
+					if (action === "accept") this.keep(path, undefined);
+					else failed.push(`${path}: ${(error as Error).message}`);
 				}
 			});
 		}

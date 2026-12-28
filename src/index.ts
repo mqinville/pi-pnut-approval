@@ -15,7 +15,7 @@ const LUA = join(dirname(fileURLToPath(import.meta.url)), "..", "nvim", "review.
 
 /** The review of a session that is being forked goes to the fork: it is about files on disk, and there is one disk. */
 const KEY = Symbol.for("pi-pnut-approval");
-const store = globalThis as unknown as Record<symbol, { forked?: string } | undefined>;
+const store = globalThis as unknown as Record<symbol, { forked?: string; left?: string } | undefined>;
 const shared = (store[KEY] ??= {});
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -119,7 +119,7 @@ class Session {
 
 	// ---- The pane ----
 
-	private count(): string {
+	count(): string {
 		const files = this.review.pending();
 		return `${plural(files.reduce((sum, it) => sum + it.changes, 0), "change")} in ${plural(files.length, "file")}`;
 	}
@@ -199,7 +199,7 @@ class Session {
 
 	takeNote() {
 		return this.review.take(this.ctx.cwd, (id) => {
-			const entries = this.ctx.sessionManager.getEntries();
+			const entries = this.ctx.sessionManager.getBranch();
 			return entries.some((entry) => entry.type === "custom_message" && (entry.details as { id?: string } | undefined)?.id === id);
 		});
 	}
@@ -222,20 +222,22 @@ export default function pnutApproval(pi: ExtensionAPI): void {
 	pi.registerShortcut(SHORTCUT, { description: "Open the pending changes", handler: run((it) => it.open()) });
 
 	pi.on("session_start", async (event, ctx) => {
-		const from = shared.forked;
-		shared.forked = undefined;
+		const { forked: from, left } = shared;
+		shared.forked = shared.left = undefined;
 		const dir = reviewDir(ctx);
 		if (event.reason === "fork" && from && existsSync(from) && !existsSync(dir)) {
 			mkdirSync(dirname(dir), { recursive: true });
 			renameSync(from, dir);
 		}
 		session = new Session(pi, ctx);
+		if (left) ctx.ui.notify(`Still pending in the session you left: ${left}. /resume it to review them.`, "info");
 		if (session.review.on) await run((it) => it.start())(ctx);
 	});
 
 	pi.on("session_shutdown", async (event) => {
 		await session?.end(event.reason);
 		if (event.reason === "fork") shared.forked = session?.dir;
+		else if (event.reason !== "reload" && session?.review.pending().length) shared.left = session.count();
 		session = undefined;
 	});
 

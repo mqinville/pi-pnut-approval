@@ -62,7 +62,13 @@ function compose(rec: Rec, next: string[], agent: boolean): Rec {
 		if (item.change) group.changes.push(item.change);
 		if (item.edit) group.edits.push(item.edit);
 	}
-	const newBase: string[] = [];
+	// Pieces of the new baseline. Joined at the end: a file can have more lines than a call can have arguments.
+	const pieces: string[][] = [];
+	let start = 0;
+	const add = (piece: string[]) => {
+		pieces.push(piece);
+		start += piece.length;
+	};
 	const changes: Change[] = [];
 	let copied = 0;
 	let shift = 0; // from the baseline to last
@@ -72,20 +78,19 @@ function compose(rec: Rec, next: string[], agent: boolean): Rec {
 		for (const it of group.changes) shift += growth(it);
 		for (const it of group.edits) editShift += growth(it);
 		const [b, d] = [group.to - shift, group.to + editShift];
-		newBase.push(...base.slice(copied, a));
-		const start = newBase.length;
+		add(base.slice(copied, a));
 		const text = next.slice(c, d);
-		if (!agent && group.changes.length === 0) newBase.push(...text);
+		if (!agent && group.changes.length === 0) add(text);
 		else {
-			newBase.push(...base.slice(a, b));
 			let mine = !agent && group.edits.length ? text : undefined;
 			if (!mine && group.changes.some((it) => it.mine)) mine = rejected(base, a, b, group.changes);
-			changes.push({ a: start, b: newBase.length, c, d, ...(mine && { mine }) });
+			changes.push({ a: start, b: start + b - a, c, d, ...(mine && { mine }) });
+			add(base.slice(a, b));
 		}
 		copied = b;
 	}
-	newBase.push(...base.slice(copied));
-	return tidy({ created: false, base: newBase, last: next, changes });
+	add(base.slice(copied));
+	return tidy({ created: false, base: whole(pieces), last: next, changes });
 }
 
 /** Join changes that touch, split those with unchanged lines inside, and drop those that change nothing. */
@@ -112,13 +117,20 @@ const growth = ({ a, b, c, d }: Hunk) => d - c - (b - a);
 
 /** What rejecting `changes` leaves of baseline lines [a, b). */
 function rejected(base: string[], a: number, b: number, changes: Change[]): string[] {
-	const out: string[] = [];
+	const pieces: string[][] = [];
 	let at = a;
 	for (const it of changes) {
-		out.push(...base.slice(at, it.a), ...(it.mine ?? base.slice(it.a, it.b)));
+		pieces.push(base.slice(at, it.a), it.mine ?? base.slice(it.a, it.b));
 		at = it.b;
 	}
-	return [...out, ...base.slice(at, b)];
+	return whole([...pieces, base.slice(at, b)]);
+}
+
+/** Join pieces of a file. A last line without a newline gets one if something now follows it. */
+function whole(pieces: string[][]): string[] {
+	const lines = pieces.flat();
+	const end = lines[0]?.endsWith("\r\n") ? "\r\n" : "\n";
+	return lines.map((line, i) => (i < lines.length - 1 && !line.endsWith("\n") ? line + end : line));
 }
 
 /** Settle change `index`. Without a result the file has to be deleted. */
@@ -129,8 +141,8 @@ export function settle(rec: Rec, index: number, action: "accept" | "reject"): Re
 	const [inBase, inLast] = [text.length - (b - a), text.length - (d - c)];
 	return {
 		created: false,
-		base: [...rec.base.slice(0, a), ...text, ...rec.base.slice(b)],
-		last: [...rec.last.slice(0, c), ...text, ...rec.last.slice(d)],
+		base: whole([rec.base.slice(0, a), text, rec.base.slice(b)]),
+		last: whole([rec.last.slice(0, c), text, rec.last.slice(d)]),
 		changes: rec.changes.flatMap((it, i) => {
 			if (i === index) return [];
 			return [i < index ? it : { ...it, a: it.a + inBase, b: it.b + inBase, c: it.c + inLast, d: it.d + inLast }];

@@ -282,3 +282,34 @@ test("notes name the change and the comment, and are sent again if they did not 
 	assert.equal(t.open().take(t.root, (id) => id === second.details.id), undefined);
 	assert.equal(t.open().take(t.root, () => false), undefined);
 });
+
+test("a file under review that turns into something unreadable", async () => {
+	const t = setup();
+	t.put(lines(1, 9));
+	await t.edit("line 3\n", "three\n");
+	writeFileSync(t.file, Buffer.from("caf\xe9\n", "latin1"));
+	assert.match((await t.review.view(t.file, undefined)).error!, /UTF-8/);
+	assert.equal((await t.review.settleAll("reject")).failed.length, 1);
+	assert.deepEqual(readFileSync(t.file), Buffer.from("caf\xe9\n", "latin1"));
+	assert.equal((await t.open().settleAll("accept")).failed.length, 0, "keeping it always works");
+	await t.write("x\n");
+	assert.equal(t.count(), "", "the old baseline is dropped");
+	assert.match(t.warnings.join(), /no longer reviewed/);
+});
+
+test("a broken state file is put aside", async () => {
+	for (const text of ["", "null", "{}", "[]", '{"files":[{"path":"/x"}]}']) {
+		const t = setup();
+		mkdirSync(join(t.root, "state"));
+		t.put(text, join(t.root, "state", "state.json"));
+		const review = t.open();
+		assert.equal(review.on, false);
+		assert.equal(review.pending().length, 0);
+		assert.equal(t.get(join(t.root, "state", "state.json.bad")), text);
+		assert.match(t.warnings.join(), /starts empty/);
+	}
+	const t = setup();
+	mkdirSync(join(t.root, "state"));
+	t.put('{"on":true,"files":[]}', join(t.root, "state", "state.json"));
+	assert.equal(t.open().take(t.root, () => false), undefined);
+});

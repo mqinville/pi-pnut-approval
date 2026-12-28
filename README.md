@@ -32,12 +32,14 @@ Accept and reject act on the change under the cursor, then move to the next one.
 - **Nothing happens to text you have not seen.** If the file changed since it was shown, accept and reject refuse and show it again.
 - **Rejecting a file the agent created deletes it**, unless you edited it.
 - **Unsaved changes are kept** when the agent edits the same file. Accepting or rejecting in a file with unsaved changes also saves them, without format-on-save.
+- **Undo (`u`) does not take back the agent's edits.** When the agent edits a file that is open in the pane, undo history starts again from there. After a reject, `u` does bring the text back, as an edit of yours.
 - **The agent is told what you rejected**, with your comment: at its next step while it works, otherwise with your next message. A rejection never starts a turn.
 - **Pending changes are saved with the session.** They survive `/reload`, closing the pane and restarting pi, and follow a `/fork`.
 
 ## Limits
 
 - Only pi's own `edit` and `write` are reviewed. What the agent changes with a shell command counts as an edit of yours, a formatter for example. Subagents are not covered.
+- Rejecting a new file leaves the folders that were created for it.
 - Deleted, renamed and binary files are not reviewed.
 - Pending changes do not follow `/wt`.
 

@@ -89,7 +89,7 @@ class Session {
 			review.on = true;
 			review.save();
 			await this.start();
-			return ctx.ui.notify(`Review is on: the agent's edits wait for your approval. ${SHORTCUT} opens them.`, "info");
+			return ctx.ui.notify(`Review is on. Agent edits apply immediately. ${SHORTCUT} opens review.`, "info");
 		}
 		if (review.pending().length) {
 			const choice = await ctx.ui.select(`${this.count()} pending. Turn review off and`, ["Keep all", "Reject all", "Cancel"]);

@@ -116,6 +116,7 @@ test("off by default; /review turns it on and off", async () => {
 	assert.equal(t.status(), undefined);
 	await t.session.prompt("/review");
 	assert.equal(t.status(), "review: on");
+	assert.deepEqual(t.said, ["Review is on. Agent edits apply immediately. ctrl+alt+r opens review."]);
 	assert.equal(opened.length, 0);
 	await t.session.prompt("go");
 	assert.equal(t.status(), "review: 2 changes in 1 file");
@@ -129,6 +130,7 @@ test("off by default; /review turns it on and off", async () => {
 	await t.session.prompt("/review");
 	assert.equal(t.get(), lines(1, 9).replace("line 1\n", "one\n"));
 	assert.equal(t.status(), undefined);
+	assert.equal(t.said.at(-1), "Review is off.");
 	t.session.dispose();
 });
 

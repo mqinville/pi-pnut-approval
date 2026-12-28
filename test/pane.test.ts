@@ -442,6 +442,20 @@ test("Neovim does not ask about a changed file when the review opens it; keeping
 	}
 });
 
+test("changing line endings on first attachment cannot erase a draft", async () => {
+	for (const [from, to] of [["\n", "\r\n"], ["\r\n", "\n"]]) {
+		const t = await drafted("ggA draft<Esc>", { text: START.replaceAll("\n", from) });
+		const disk = "start\nkeep\nFINISH\n".replaceAll("\n", to);
+		await t.write(disk, "c.txt");
+		t.review();
+		await until("reviewed", async () => (await t.drawn()) || (await t.lua("return vim.v.errmsg")));
+		assert.equal(await t.lua("return vim.v.errmsg"), "");
+		assert.equal(await t.buffer(), "start draft\nkeep\nFINISH");
+		assert.equal(await t.modified(), true);
+		assert.equal(t.get("c.txt"), disk);
+	}
+});
+
 test("a draft in a file opened through a link is kept too", async () => {
 	for (const hidden of [true, false]) {
 		const t = await setup({ "a.txt": lines(1, 5), "c.txt": START });

@@ -126,7 +126,8 @@ change also saves the buffer, without running format-on-save.
 
 When the file changes on disk while the buffer has unsaved changes, Neovim reloads it and puts the unsaved changes back
 with a three-way merge. Where the two overlap, the buffer keeps your text, still unsaved, and you get a warning. Undo
-then goes back to the reloaded file at most, so it never takes back an edit of the agent.
+then goes back to the reloaded file at most, so it never takes back an edit of the agent. If the agent converted a whole
+file between LF and CRLF and the draft still uses the original endings, the merge uses the new disk line endings.
 
 ### Unsaved changes from before the review
 

@@ -64,8 +64,20 @@ local function plain(lines)
   return vim.tbl_map(function(line) return line:sub(-1) == "\n" and line:sub(1, -2) or line .. "\1" end, lines)
 end
 
+--- Only a uniform line ending can be translated without guessing.
+local function ending(text)
+  if not text:find("\n", 1, true) then return end
+  if not text:find("\r\n", 1, true) then return "\n" end
+  if text:sub(1, 1) ~= "\n" and not text:find("[^\r]\n") then return "\r\n" end
+end
+
 --- Three-way merge. Where both sides changed the same lines, mine wins; the second result says whether that happened.
 function M.merge(base, mine, theirs)
+  -- A file-wide conversion by the agent is not a conflict on every line of the user's draft.
+  local from, to = ending(base), ending(theirs)
+  if from and to and from ~= to and ending(mine) == from then
+    base, mine = base:gsub(from, to), mine:gsub(from, to)
+  end
   local b, m, t = pieces(base), pieces(mine), pieces(theirs)
   local items = {}
   for _, h in ipairs(hunks(plain(b), plain(m))) do items[#items + 1] = { h[1], h[2], h, nil } end
@@ -108,6 +120,10 @@ end
 --- Replace the buffer's text, touching only the lines that differ.
 local function set_text(buf, text)
   local eol = ({ dos = "\r\n", mac = "\r" })[vim.bo[buf].fileformat] or "\n"
+  -- A merged draft may have mixed endings. A literal LF inside a Neovim line would fail partway through.
+  if eol ~= "\n" and text:gsub(eol, ""):find("\n", 1, true) then
+    vim.bo[buf].fileformat, eol = "unix", "\n"
+  end
   if vim.bo[buf].bomb then text = text:gsub("^\239\187\191", "") end
   local new = vim.split(text, eol, { plain = true })
   local ends = #new > 1 and new[#new] == ""
@@ -273,6 +289,10 @@ local function sync(buf, disk, undoable)
   local win = vim.fn.bufwinid(buf)
   if win == -1 then return false end
   local mine, base = serialize(buf), st.disk
+  if mine ~= base and not vim.bo[buf].modifiable then
+    notify("Can't merge unsaved changes in a nonmodifiable buffer. Make it modifiable and reopen review.", "WARN")
+    return false
+  end
   local before = api.nvim_buf_get_lines(buf, 0, -1, false)
   local view = api.nvim_win_call(win, vim.fn.winsaveview)
   local undoreload = vim.o.undoreload

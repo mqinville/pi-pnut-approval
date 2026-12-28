@@ -1,0 +1,270 @@
+import { createHash, randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import { type Change, fold, type Rec, record, settle } from "./changes.ts";
+import { split } from "./lines.ts";
+import { type Note, noteText } from "./notes.ts";
+import type { PaneRef } from "./rex.ts";
+
+export type Action = "accept" | "reject";
+
+export interface ViewChange {
+	start: number;
+	count: number;
+	old: string;
+	mine: boolean;
+}
+export interface View {
+	token: string;
+	changes: ViewChange[];
+	created: boolean;
+	/** The disk content, if it is not what the buffer is based on. */
+	disk?: string;
+	missing?: boolean;
+	error?: string;
+}
+export interface ActRequest {
+	path: string;
+	token: string;
+	action: Action;
+	scope: "change" | "file";
+	change?: number;
+	text?: string;
+	comment?: string;
+}
+export interface ActReply {
+	ok?: boolean;
+	stale?: boolean;
+	disk?: string;
+	missing?: boolean;
+	kept?: boolean;
+}
+
+export const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/** One name per file, as in pi's mutation queue. */
+export function canonical(path: string): string {
+	const full = resolve(path);
+	try {
+		return realpathSync.native(full);
+	} catch {
+		const parent = dirname(full);
+		return parent === full ? full : join(canonical(parent), basename(full));
+	}
+}
+
+/** The text of a file, or null if there is none. Throws for files that can't be reviewed. */
+function read(path: string): string | null {
+	let data: Buffer;
+	try {
+		data = readFileSync(path);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		// A link to nowhere: writing creates its target, and deleting `path` would remove the link instead.
+		if (lstatSync(path, { throwIfNoEntry: false })) throw new Error("broken link");
+		return null;
+	}
+	const text = data.toString("utf8");
+	if (text.includes("\0") || !Buffer.from(text).equals(data)) throw new Error("not a UTF-8 text file");
+	return text;
+}
+
+/** The files under review in a session, and the only code that settles changes on disk. See docs/protocol.md. */
+export class Review {
+	on = false;
+	pane?: PaneRef;
+	readonly files = new Map<string, Rec>();
+	/** Files that are missing for now. Their baseline is kept, in case the agent writes them again. */
+	private gone = new Set<string>();
+	/** Rejections the agent has not been told about. */
+	notes: Note[] = [];
+	/** The last message to the agent, until it is seen in the session. */
+	private sent?: { id: string; notes: Note[] };
+	private readonly file: string;
+	private readonly changed: () => void;
+	private readonly warn: (message: string) => void;
+
+	constructor(dir: string, changed: () => void = () => {}, warn: (message: string) => void = () => {}) {
+		this.file = join(dir, "state.json");
+		this.changed = changed;
+		this.warn = warn;
+		let saved: any;
+		try {
+			saved = JSON.parse(readFileSync(this.file, "utf8"));
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") warn(`Saved review not readable: ${(error as Error).message}`);
+			return;
+		}
+		this.on = saved.on;
+		this.pane = saved.pane;
+		this.notes = saved.notes;
+		this.sent = saved.sent;
+		for (const { path, created, base, last, changes } of saved.files) {
+			this.files.set(path, { created, base: split(base), last: split(last), changes: changes.map((it: any) => ("mine" in it ? { ...it, mine: split(it.mine) } : it)) });
+		}
+	}
+
+	save(): void {
+		const dir = dirname(this.file);
+		try {
+			if (!this.on && !this.files.size && !this.notes.length && !this.sent && !this.pane) return rmSync(dir, { recursive: true, force: true });
+			const files = [...this.files].map(([path, { created, base, last, changes }]) => ({
+				path,
+				created,
+				base: base.join(""),
+				last: last.join(""),
+				changes: changes.map((it) => (it.mine ? { ...it, mine: it.mine.join("") } : it)),
+			}));
+			mkdirSync(dir, { recursive: true, mode: 0o700 });
+			const { on, pane, notes, sent } = this;
+			writeFileSync(`${this.file}.new`, JSON.stringify({ on, pane, notes, sent, files }), { mode: 0o600 });
+			renameSync(`${this.file}.new`, this.file);
+		} catch (error) {
+			this.warn(`Review not saved, it would be lost on /reload: ${(error as Error).message}`);
+		}
+	}
+
+	/** Pending changes per file. */
+	pending(): { path: string; changes: number }[] {
+		return [...this.files].filter(([path]) => !this.gone.has(path)).map(([path, rec]) => ({ path, changes: rec.changes.length }));
+	}
+
+	private keep(path: string, rec: Rec | undefined): void {
+		if (rec?.changes.length) this.files.set(path, rec);
+		else this.files.delete(path);
+	}
+
+	/** Write a file for the agent and record the change. pi's tools call this while they hold the file's mutation queue. */
+	async write(path: string, content: string): Promise<void> {
+		if (!this.on) return writeFile(path, content, "utf-8");
+		const key = canonical(path);
+		const known = this.files.get(key);
+		let before: string | null | undefined;
+		try {
+			before = read(key);
+		} catch {
+			// Not reviewable: pi's tool writes it, or reports what is wrong.
+		}
+		if (before !== undefined || known) {
+			this.keep(key, record(known, before == null ? null : split(before), split(content)));
+			this.gone.delete(key);
+			// Before the write: if pi dies in between, the difference reads as an edit of the user, and none of it is lost.
+			this.save();
+		}
+		try {
+			writeFileSync(path, content, "utf-8");
+		} catch (error) {
+			this.keep(key, known);
+			this.save();
+			throw error;
+		} finally {
+			this.changed();
+		}
+	}
+
+	/** Read a file and take edits by others into its review. */
+	private look(path: string): { disk: string | null; rec?: Rec } {
+		const disk = read(path);
+		const rec = this.files.get(path);
+		if (!rec) return { disk };
+		let now: Rec | undefined = rec;
+		if (disk !== null) now = fold(rec, split(disk));
+		else if (rec.created) now = undefined;
+		const moved = now !== rec || this.gone.has(path) !== (disk === null);
+		this.keep(path, now);
+		if (disk === null) this.gone.add(path);
+		else this.gone.delete(path);
+		if (moved) {
+			this.save();
+			this.changed();
+		}
+		return { disk, rec: this.files.get(path) };
+	}
+
+	/** What the pane shows for a file, with the buffer's unsaved text if there is any. */
+	private see(path: string, text?: string): { disk: string | null; rec?: Rec; token: string } {
+		const { disk, rec } = this.look(path);
+		const seen = rec && disk !== null && text !== undefined ? fold(rec, split(text)) : rec;
+		return { disk, rec: seen, token: sha(JSON.stringify([seen?.created, seen?.base, seen?.changes, disk, text])) };
+	}
+
+	view(path: string, basedOn: string | undefined, text?: string): Promise<View> {
+		return withFileMutationQueue(path, async () => {
+			try {
+				const { disk, rec, token } = this.see(path, text);
+				if (disk === null) return { token, changes: [], created: false, missing: true };
+				const changes = (rec?.changes ?? []).map((it) => ({ start: it.c, count: it.d - it.c, old: rec!.base.slice(it.a, it.b).join(""), mine: !!it.mine }));
+				return { token, changes, created: !!rec?.created, ...(sha(disk) !== basedOn && { disk }) };
+			} catch (error) {
+				return { token: "", changes: [], created: false, error: (error as Error).message };
+			}
+		});
+	}
+
+	/** Accept or reject what a view showed. Does nothing if the file, or the review of it, is not as shown any more. */
+	act({ path, token, action, scope, change = 0, text, comment }: ActRequest): Promise<ActReply> {
+		return withFileMutationQueue(path, async () => {
+			const seen = this.see(path, text);
+			if (!seen.rec || seen.disk === null || seen.token !== token || !seen.rec.changes[change]) return { stale: true };
+			const which = scope === "file" ? seen.rec.changes.map((_, i) => i) : [change];
+			return this.settle(path, seen.rec, seen.disk, which, action, comment);
+		});
+	}
+
+	/** Runs right after the file was read, without giving up control in between. */
+	private settle(path: string, rec: Rec, disk: string, which: number[], action: Action, comment?: string): ActReply {
+		const notes: Note[] = [];
+		let now: Rec | undefined = rec;
+		for (const index of [...which].reverse()) {
+			if (action === "reject") notes.unshift(describe(path, rec, rec.changes[index], comment));
+			now = settle(now!, index, action);
+		}
+		const content = now ? now.last.join("") : null;
+		if (content === null) unlinkSync(path);
+		else if (content !== disk) writeFileSync(path, content, "utf-8");
+		this.keep(path, now);
+		this.notes.push(...notes);
+		this.save();
+		this.changed();
+		return { ok: true, ...(content === null ? { missing: true } : { disk: content }), kept: notes.some((it) => it.kept) };
+	}
+
+	/** Settle everything that is pending. Returns the files where text of the user was kept, and those that failed. */
+	async settleAll(action: Action): Promise<{ kept: string[]; failed: string[] }> {
+		const kept: string[] = [];
+		const failed: string[] = [];
+		for (const path of [...this.files.keys()]) {
+			await withFileMutationQueue(path, async () => {
+				try {
+					const { disk, rec } = this.look(path);
+					if (!rec) return;
+					if (disk === null) this.keep(path, undefined);
+					else if (this.settle(path, rec, disk, rec.changes.map((_, i) => i), action).kept) kept.push(path);
+				} catch (error) {
+					failed.push(`${path}: ${(error as Error).message}`);
+				}
+			});
+		}
+		this.save();
+		this.changed();
+		return { kept, failed };
+	}
+
+	/** The message that tells the agent about rejections, if there are any. `delivered` looks for an earlier one. */
+	take(cwd: string, delivered: (id: string) => boolean) {
+		if (!this.sent && !this.notes.length) return undefined;
+		if (this.sent && !delivered(this.sent.id)) this.notes.unshift(...this.sent.notes);
+		this.sent = this.notes.length ? { id: randomUUID(), notes: this.notes } : undefined;
+		this.notes = [];
+		this.save();
+		return this.sent && { customType: "review", content: noteText(this.sent.notes, cwd), display: true, details: { id: this.sent.id } };
+	}
+}
+
+function describe(path: string, rec: Rec, { a, b, c, d, mine }: Change, comment?: string): Note {
+	const lines = (sign: string, text: string[]) => text.map((line) => sign + line.replace(/\r?\n$/, ""));
+	const diff = [...lines("-", rec.base.slice(a, b)), ...lines("+", rec.last.slice(c, d))];
+	return { path, line: c + 1, diff, created: rec.created, kept: !!mine, ...(comment && { comment }) };
+}

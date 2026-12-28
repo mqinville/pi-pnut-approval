@@ -1,0 +1,480 @@
+-- The review pane: shows pending changes in the real files and asks pi to settle them. See docs/protocol.md.
+-- pi runs this with dofile() in the Neovim it starts, and only there, so the keys exist in the review pane only.
+
+local M = {}
+local api, uv = vim.api, vim.uv
+local ns = api.nvim_create_namespace("pnut_review")
+local group = api.nvim_create_augroup("pnut_review", {})
+local ORPHAN_MS = 60000
+local ALONE = "pi is not connected. If it is reloading, try again in a moment."
+local STALE = "The file changed since it was shown, so nothing was done. Look again."
+
+---@type { path: string, label: string, changes: integer }[]
+M.files = {}
+-- Per buffer: path, disk (the content the buffer is based on), and what is drawn: token, changes, tick.
+M.bufs = {}
+
+local function notify(message, level)
+  vim.notify(message, vim.log.levels[level or "INFO"], { title = "Review" })
+end
+
+-- ---- Text -----------------------------------------------------------------------------------------------------
+
+--- The buffer as it would be written, without the newline that 'fixendofline' adds.
+local function serialize(buf)
+  local bo = vim.bo[buf]
+  local eol = ({ dos = "\r\n", mac = "\r" })[bo.fileformat] or "\n"
+  local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
+  local bom = bo.bomb and "\239\187\191" or ""
+  -- An empty file and a file with one empty line look the same, except for their size.
+  if #lines == 1 and lines[1] == "" and api.nvim_buf_call(buf, function() return vim.fn.line2byte(2) end) < 0 then return bom end
+  return bom .. table.concat(lines, eol) .. (bo.endofline and eol or "")
+end
+
+--- Differences as half-open ranges: lines [a, b) of x became [c, d) of y.
+local function hunks(x, y)
+  local join = function(lines) return table.concat(lines, "\n") .. "\n" end
+  local out = {}
+  for _, h in ipairs(vim.text.diff(join(x), join(y), { result_type = "indices" })) do
+    local a, n, c, m = unpack(h)
+    if n == 0 then a = a + 1 end
+    if m == 0 then c = c + 1 end
+    out[#out + 1] = { a - 1, a - 1 + n, c - 1, c - 1 + m }
+  end
+  return out
+end
+
+--- Three-way merge. Where both sides changed the same lines, mine wins; the second result says whether that happened.
+function M.merge(base, mine, theirs)
+  local b, m, t = vim.split(base, "\n"), vim.split(mine, "\n"), vim.split(theirs, "\n")
+  local items = {}
+  for _, h in ipairs(hunks(b, m)) do items[#items + 1] = { h[1], h[2], h, nil } end
+  for _, h in ipairs(hunks(b, t)) do items[#items + 1] = { h[1], h[2], nil, h } end
+  table.sort(items, function(p, q)
+    if p[1] ~= q[1] then return p[1] < q[1] end
+    if p[2] ~= q[2] then return p[2] < q[2] end
+    return p[3] ~= nil and q[3] == nil
+  end)
+  local groups = {}
+  for _, it in ipairs(items) do
+    local g = groups[#groups]
+    if not g or not (it[1] < g.to or (it[1] == it[2] and g.from == g.to and it[1] == g.from)) then
+      g = { from = it[1], to = it[2], mine = {}, theirs = {} }
+      groups[#groups + 1] = g
+    end
+    g.to = math.max(g.to, it[2])
+    table.insert(it[3] and g.mine or g.theirs, it[3] or it[4])
+  end
+  local out, at, conflict, shift = {}, 0, false, { mine = 0, theirs = 0 }
+  local region = function(g, side, lines)
+    local from = g.from + shift[side]
+    for _, h in ipairs(g[side]) do shift[side] = shift[side] + (h[4] - h[3]) - (h[2] - h[1]) end
+    return vim.list_slice(lines, from + 1, g.to + shift[side])
+  end
+  for _, g in ipairs(groups) do
+    vim.list_extend(out, b, at + 1, g.from)
+    local ours, other = region(g, "mine", m), region(g, "theirs", t)
+    if #g.mine > 0 and #g.theirs > 0 and not vim.deep_equal(ours, other) then conflict = true end
+    vim.list_extend(out, #g.mine > 0 and ours or other)
+    at = g.to
+  end
+  vim.list_extend(out, b, at + 1, #b)
+  return table.concat(out, "\n"), conflict
+end
+
+--- Replace the buffer's text, touching only the lines that differ.
+local function set_text(buf, text)
+  local eol = ({ dos = "\r\n", mac = "\r" })[vim.bo[buf].fileformat] or "\n"
+  if vim.bo[buf].bomb then text = text:gsub("^\239\187\191", "") end
+  local new = vim.split(text, eol, { plain = true })
+  local ends = #new > 1 and new[#new] == ""
+  if ends then table.remove(new) end
+  local list = hunks(api.nvim_buf_get_lines(buf, 0, -1, false), new)
+  for i = #list, 1, -1 do
+    local a, b, c, d = unpack(list[i])
+    api.nvim_buf_set_lines(buf, a, b, false, vim.list_slice(new, c + 1, d))
+  end
+  if text ~= "" and vim.bo[buf].endofline ~= ends then
+    vim.bo[buf].endofline = ends
+    vim.bo[buf].modified = true
+  end
+end
+
+-- ---- Connection -----------------------------------------------------------------------------------------------
+
+local pipe, alone_since, last_id = nil, uv.now(), 0
+local waiting = {}
+
+local function request(message, done)
+  if not pipe then return notify(ALONE, "WARN") end
+  last_id = last_id + 1
+  message.id = last_id
+  waiting[last_id] = done or function() end
+  pipe:write(vim.json.encode(message) .. "\n")
+end
+
+local function unsaved()
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    if api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified and vim.bo[buf].buftype == "" then return true end
+  end
+  return false
+end
+
+local function receive(line)
+  local message = vim.json.decode(line, { luanil = { object = true, array = true } })
+  if message.id then
+    local done = waiting[message.id]
+    waiting[message.id] = nil
+    if done then done(message) end
+  elseif message.t == "state" then
+    M.files = message.files
+    for _, win in ipairs(api.nvim_list_wins()) do
+      local buf = api.nvim_win_get_buf(win)
+      if M.bufs[buf] then M.refresh(buf) end
+    end
+  elseif message.t == "open" then
+    M.open_file(M.files[1], 1)
+  elseif message.t == "close" then
+    if unsaved() then pipe:write('{"t":"dirty"}\n') else vim.cmd("qa!") end
+  end
+end
+
+local function connect()
+  local new = uv.new_pipe()
+  local retry = function()
+    if new:is_closing() then return end
+    new:close()
+    if pipe == new then pipe, alone_since = nil, uv.now() end
+    waiting = {}
+    for _, st in pairs(M.bufs) do st.acting = false end
+    vim.schedule(function()
+      -- pi is gone for good, for example because it was killed.
+      if uv.now() - alone_since > ORPHAN_MS and not unsaved() then vim.cmd("qa!") end
+      vim.defer_fn(connect, 300)
+    end)
+  end
+  new:connect(vim.env.PNUT_REVIEW_SOCKET, function(err)
+    if err then return retry() end
+    pipe = new
+    local rest = ""
+    new:read_start(function(failed, data)
+      if failed or not data then return retry() end
+      rest = rest .. data
+      local lines = vim.split(rest, "\n", { plain = true })
+      rest = table.remove(lines)
+      for _, line in ipairs(lines) do vim.schedule(function() receive(line) end) end
+    end)
+  end)
+end
+
+-- ---- Drawing --------------------------------------------------------------------------------------------------
+
+local function virtual(text, width)
+  text = text:gsub("\r$", ""):gsub("\t", (" "):rep(vim.bo.tabstop)):gsub("%c", "?")
+  return { { text .. (" "):rep(math.max(0, width - vim.fn.strdisplaywidth(text))), "PnutReviewDelete" } }
+end
+
+--- The line a change is reached at. A change that only removes lines has none of its own.
+local function row_of(buf, change) return math.min(change.start, api.nvim_buf_line_count(buf) - 1) end
+
+local function draw(buf)
+  local st = M.bufs[buf]
+  api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  for i, change in ipairs(st.changes) do
+    local row = row_of(buf, change)
+    for line = change.start, change.start + change.count - 1 do
+      if line < api.nvim_buf_line_count(buf) then
+        api.nvim_buf_set_extmark(buf, ns, line, 0, { line_hl_group = "PnutReviewAdd", priority = 90 })
+      end
+    end
+    local label = (" %d/%d%s%s"):format(i, #st.changes, st.created and " new file" or "", change.mine and " with your edits" or "")
+    local old = change.old == "" and {} or vim.split((change.old:gsub("\n$", "")), "\n", { plain = true })
+    local lines = vim.tbl_map(function(text) return virtual(text, vim.o.columns) end, old)
+    api.nvim_buf_set_extmark(buf, ns, row, 0, {
+      virt_lines = #lines > 0 and lines or nil,
+      -- After the last line of the file there is no line to be above of.
+      virt_lines_above = change.start == row,
+      virt_text = { { label, "PnutReviewLabel" } },
+      virt_text_pos = change.count > 0 and "eol" or "right_align",
+    })
+  end
+end
+
+local function current(buf)
+  local st = M.bufs[buf]
+  local line = api.nvim_win_get_cursor(0)[1] - 1
+  for i, change in ipairs(st and st.changes or {}) do
+    local row = row_of(buf, change)
+    if line == row or (line >= change.start and line < change.start + change.count) then return i end
+  end
+end
+
+local function go(buf, index)
+  local change = M.bufs[buf].changes[index]
+  if not change then return end
+  local row = row_of(buf, change)
+  vim.cmd("normal! m'")
+  api.nvim_win_set_cursor(0, { row + 1, 0 })
+  vim.cmd("normal! zvzz")
+  -- Removed lines above the first line of the window are only visible as filler.
+  local removed = select(2, change.old:gsub("\n", "\n")) + (change.old:match("[^\n]$") and 1 or 0)
+  if removed > 0 and (row == 0 or vim.fn.line("w0") == row + 1) then
+    vim.fn.winrestview({ topline = row + 1, topfill = math.min(removed, api.nvim_win_get_height(0) - 1) })
+  end
+end
+
+-- ---- Keeping up with the file ---------------------------------------------------------------------------------
+
+--- The file changed on disk: load it, and put unsaved changes back on top. Returns true if that worked.
+local function sync(buf, disk)
+  local st = M.bufs[buf]
+  local win = vim.fn.bufwinid(buf)
+  if win == -1 then return false end
+  local mine, base = serialize(buf), st.disk
+  local before = api.nvim_buf_get_lines(buf, 0, -1, false)
+  local view = api.nvim_win_call(win, vim.fn.winsaveview)
+  st.syncing = true
+  local ok, err = pcall(api.nvim_win_call, win, function() vim.cmd("silent keepalt keepjumps edit!") end)
+  st.syncing = false
+  local loaded = serialize(buf)
+  if not ok and loaded == mine then
+    notify(("Could not reload %s: %s"):format(st.path, err), "ERROR")
+    return false
+  end
+  st.disk = loaded
+  if mine ~= base and mine ~= loaded then
+    local merged, conflict = M.merge(base, mine, loaded)
+    if merged ~= loaded then set_text(buf, merged) end
+    if conflict then
+      notify("The file changed on disk where you have unsaved changes. The buffer keeps your text; saving it replaces what is on disk there.", "WARN")
+    end
+  end
+  -- Keep the cursor on the same text.
+  local line = view.lnum - 1
+  for _, h in ipairs(hunks(before, api.nvim_buf_get_lines(buf, 0, -1, false))) do
+    if h[2] <= view.lnum - 1 then
+      line = line + (h[4] - h[3]) - (h[2] - h[1])
+    elseif h[1] <= view.lnum - 1 then
+      line = math.min(line, h[4] - 1)
+    end
+  end
+  view.topline = math.max(1, view.topline + line + 1 - view.lnum)
+  view.lnum = math.max(1, math.min(line + 1, api.nvim_buf_line_count(buf)))
+  api.nvim_win_call(win, function() vim.fn.winrestview(view) end)
+  -- Read in another encoding, for example. Or the file changed once more: then the next round gets it.
+  st.differs = loaded == disk and 0 or (st.differs or 0) + 1
+  if st.differs < 5 then return true end
+  notify(("Neovim does not read %s as it is on disk, so it can't be reviewed here."):format(st.path), "ERROR")
+end
+
+local function forget(buf)
+  M.bufs[buf] = nil
+  if api.nvim_buf_is_valid(buf) then
+    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    api.nvim_clear_autocmds({ group = group, buffer = buf })
+  end
+end
+
+--- The file is gone from disk. Close its buffer, unless that would lose something.
+local function gone(buf)
+  local st = M.bufs[buf]
+  if serialize(buf) ~= st.disk then
+    st.token, st.changes = nil, {}
+    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    return notify(("%s was deleted. Your unsaved changes are still in the buffer."):format(st.path), "WARN")
+  end
+  forget(buf)
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    api.nvim_win_call(win, function() vim.cmd("enew") end)
+  end
+  api.nvim_buf_delete(buf, { force = true })
+end
+
+--- Ask pi what is pending in the buffer as it is now, and draw it.
+function M.refresh(buf, done)
+  local st = M.bufs[buf]
+  if not st or st.acting or not pipe or not api.nvim_buf_is_loaded(buf) then return end
+  st.round = (st.round or 0) + 1
+  local round, tick, text = st.round, api.nvim_buf_get_changedtick(buf), serialize(buf)
+  st.done = done or st.done
+  request({ t = "view", path = st.path, disk = vim.fn.sha256(st.disk), text = text ~= st.disk and text or nil }, function(reply)
+    if M.bufs[buf] ~= st or st.round ~= round then return end
+    if not api.nvim_buf_is_loaded(buf) then return end
+    if reply.error then return notify(("%s: %s"):format(st.path, reply.error), "ERROR") end
+    if reply.missing then return gone(buf) end
+    if reply.disk then
+      if sync(buf, reply.disk) then M.refresh(buf) end
+      return
+    end
+    if api.nvim_buf_get_changedtick(buf) ~= tick then return M.refresh(buf) end
+    st.token, st.changes, st.created, st.tick, st.text = reply.token, reply.changes, reply.created, tick, text
+    draw(buf)
+    local callback = st.done
+    st.done = nil
+    if callback then callback() end
+  end)
+end
+
+local function watch(buf, path)
+  M.bufs[buf] = { path = path, disk = serialize(buf), changes = {} }
+  local timer = uv.new_timer()
+  local on = function(events, callback) api.nvim_create_autocmd(events, { group = group, buffer = buf, callback = callback }) end
+  on({ "TextChanged", "TextChangedI", "TextChangedP" }, function()
+    timer:start(80, 0, vim.schedule_wrap(function() M.refresh(buf) end))
+  end)
+  on({ "BufReadPost", "BufWritePost" }, function()
+    M.bufs[buf].disk = serialize(buf)
+    if not M.bufs[buf].syncing then M.refresh(buf) end
+  end)
+  on("BufEnter", function() M.refresh(buf) end)
+  -- Instead of Neovim's question: a refresh keeps the unsaved changes.
+  on("FileChangedShell", function()
+    vim.v.fcs_choice = ""
+    vim.schedule(function() M.refresh(buf) end)
+  end)
+  on({ "BufDelete", "BufWipeout" }, function() forget(buf) end)
+end
+
+--- Show a file at one of its changes; a negative index counts from the end.
+function M.open_file(file, index)
+  if not file then return notify("Nothing left to review.") end
+  if vim.fn.mode() ~= "n" then vim.cmd("stopinsert") end
+  if api.nvim_buf_get_name(0) ~= file.path then vim.cmd("edit " .. vim.fn.fnameescape(file.path)) end
+  local buf = api.nvim_get_current_buf()
+  if not M.bufs[buf] then watch(buf, file.path) end
+  M.refresh(buf, function()
+    if api.nvim_get_current_buf() ~= buf then return end
+    local count = #M.bufs[buf].changes
+    go(buf, index < 0 and count + 1 + index or math.min(index, count))
+  end)
+end
+
+-- ---- Actions --------------------------------------------------------------------------------------------------
+
+local function file_index(path)
+  for i, file in ipairs(M.files) do
+    if file.path == path then return i end
+  end
+end
+
+--- Next (1) or previous (-1) change, across files.
+function M.move(step)
+  local buf = api.nvim_get_current_buf()
+  local st = M.bufs[buf]
+  local line = api.nvim_win_get_cursor(0)[1] - 1
+  local list = st and st.changes or {}
+  for n = 1, #list do
+    local i = step > 0 and n or #list + 1 - n
+    local row = row_of(buf, list[i])
+    local inside = current(buf) == i
+    if not inside and ((step > 0 and row > line) or (step < 0 and row < line)) then return go(buf, i) end
+  end
+  if #M.files == 0 then return notify("Nothing left to review.") end
+  local at = st and file_index(st.path) or (step > 0 and 0 or 1)
+  M.open_file(M.files[(at - 1 + step) % #M.files + 1], step > 0 and 1 or -1)
+end
+
+local comment_draft = ""
+
+function M.act(action, scope, comment, shown)
+  local buf = api.nvim_get_current_buf()
+  local st = M.bufs[buf]
+  if not st or #st.changes == 0 then return notify("No pending change in this file.", "WARN") end
+  if st.acting then return end
+  if not pipe then return notify(ALONE, "WARN") end
+  shown = shown or { token = st.token, change = current(buf) }
+  if scope == "change" and not shown.change then return notify("No change under the cursor. ]r goes to the next one.", "WARN") end
+  if st.token ~= shown.token or api.nvim_buf_get_changedtick(buf) ~= st.tick then
+    M.refresh(buf)
+    return notify(STALE, "WARN")
+  end
+  local text, order = st.text, file_index(st.path) or 1
+  local index = scope == "change" and shown.change or 1
+  st.acting = true
+  request({
+    t = "act",
+    path = st.path,
+    token = st.token,
+    action = action,
+    scope = scope,
+    change = index - 1,
+    text = text ~= st.disk and text or nil,
+    comment = comment,
+  }, function(reply)
+    st.acting = false
+    if reply.error then return notify("Nothing was done: " .. reply.error, "ERROR") end
+    if reply.stale then
+      M.refresh(buf)
+      return notify(STALE, "WARN")
+    end
+    comment_draft = ""
+    if reply.kept then notify("You had edited this change, so your text was kept. Lines of the agent around it may remain.", "WARN") end
+    local advance = function()
+      if M.bufs[buf] and M.bufs[buf].changes[index] then return go(buf, index) end
+      -- This file's later changes are done: the next file, then what was skipped here.
+      local same = file_index(st.path)
+      local next_file = M.files[same and same % #M.files + 1 or order] or M.files[1]
+      M.open_file(next_file, 1)
+    end
+    if M.bufs[buf] ~= st then return advance() end
+    if reply.missing then
+      -- The text that was sent is what pi deleted.
+      st.disk = text
+      gone(buf)
+      return advance()
+    end
+    -- pi has written the unsaved text too. Anything typed since then is merged on top.
+    local dirty = text ~= st.disk
+    st.disk = text
+    if dirty or reply.disk ~= text then sync(buf, reply.disk) end
+    M.refresh(buf, advance)
+  end)
+end
+
+function M.comment()
+  local buf = api.nvim_get_current_buf()
+  local st = M.bufs[buf]
+  local shown = st and { token = st.token, change = current(buf) }
+  if not shown or not shown.change then return M.act("reject", "change") end
+  vim.ui.input({ prompt = "Why reject this change? ", default = comment_draft }, function(comment)
+    if not comment then return end
+    comment_draft = comment
+    M.act("reject", "change", vim.trim(comment) ~= "" and comment or nil, shown)
+  end)
+end
+
+function M.list()
+  if #M.files == 0 then return notify("Nothing left to review.") end
+  vim.ui.select(M.files, {
+    prompt = "Pending files",
+    format_item = function(file) return ("%s (%d)"):format(file.label, file.changes) end,
+  }, function(file)
+    if file then M.open_file(file, 1) end
+  end)
+end
+
+-- ---- Setup ----------------------------------------------------------------------------------------------------
+
+local function highlights()
+  api.nvim_set_hl(0, "PnutReviewAdd", { link = "DiffAdd", default = true })
+  api.nvim_set_hl(0, "PnutReviewDelete", { link = "DiffDelete", default = true })
+  api.nvim_set_hl(0, "PnutReviewLabel", { link = "Comment", default = true })
+end
+
+highlights()
+api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
+
+local function map(lhs, desc, callback) vim.keymap.set("n", lhs, callback, { desc = desc }) end
+map("]r", "Next change", function() M.move(1) end)
+map("[r", "Previous change", function() M.move(-1) end)
+map("<leader>ra", "Accept change", function() M.act("accept", "change") end)
+map("<leader>rr", "Reject change", function() M.act("reject", "change") end)
+map("<leader>rc", "Reject with a comment", M.comment)
+map("<leader>rA", "Accept file", function() M.act("accept", "file") end)
+map("<leader>rR", "Reject file", function() M.act("reject", "file") end)
+map("<leader>rl", "List pending files", M.list)
+map("<leader>rq", "Back to the chat", function() request({ t = "hide" }) end)
+pcall(function() require("which-key").add({ { "<leader>r", group = "review" } }) end)
+
+connect()
+return M

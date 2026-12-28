@@ -1,0 +1,252 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, renameSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { label } from "./notes.ts";
+import { find, hidePane, openPane, type PaneRef, paneExists, showPane, unavailable } from "./rex.ts";
+import { type ActRequest, Review } from "./review.ts";
+import { PaneServer } from "./server.ts";
+import { trackedTools } from "./tools.ts";
+
+const SHORTCUT = "ctrl+alt+r";
+const LUA = join(dirname(fileURLToPath(import.meta.url)), "..", "nvim", "review.lua");
+
+/** The review of a session that is being forked goes to the fork: it is about files on disk, and there is one disk. */
+const KEY = Symbol.for("pi-pnut-approval");
+const store = globalThis as unknown as Record<symbol, { forked?: string } | undefined>;
+const shared = (store[KEY] ??= {});
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** The pane, for tests to replace. */
+export const panes = { unavailable, open: openPane, show: showPane, hide: hidePane, exists: paneExists };
+
+function reviewDir(ctx: ExtensionContext): string {
+	const { sessionManager } = ctx;
+	const id = sessionManager.getSessionId();
+	return sessionManager.getSessionFile() ? join(sessionManager.getSessionDir(), "artifacts", id, "review") : join(tmpdir(), `pnut-review-${id}`);
+}
+
+/** One session of pi, until it ends or /reload. */
+class Session {
+	readonly review: Review;
+	readonly dir: string;
+	private readonly server: PaneServer;
+	private readonly pi: ExtensionAPI;
+	private readonly ctx: ExtensionContext;
+	private tracked = false;
+	private launched = false;
+	private openWhenConnected = false;
+	private ended = false;
+	private closing?: (stays: boolean) => void;
+	private queue: Promise<unknown> = Promise.resolve();
+
+	constructor(pi: ExtensionAPI, ctx: ExtensionContext) {
+		this.pi = pi;
+		this.ctx = ctx;
+		this.dir = reviewDir(ctx);
+		this.review = new Review(this.dir, () => this.changed(), (message) => ctx.ui.notify(message, "warning"));
+		const name = createHash("sha256").update(ctx.sessionManager.getSessionId()).digest("hex").slice(0, 8);
+		this.server = new PaneServer(
+			join(tmpdir(), `pnut-${process.pid}-${name}.sock`),
+			(message) => this.handle(message),
+			() => {
+				this.server.send(this.state());
+				if (this.openWhenConnected) this.server.send({ t: "open" });
+				this.openWhenConnected = false;
+			},
+		);
+	}
+
+	// ---- Turning it on and off ----
+
+	async start(): Promise<void> {
+		if (!this.tracked) {
+			const tools = this.pi.getAllTools();
+			for (const tool of trackedTools(this.ctx.cwd, this.review)) {
+				const current = tools.find((it) => it.name === tool.name);
+				if (current?.sourceInfo.source === "builtin") this.pi.registerTool(tool as Parameters<ExtensionAPI["registerTool"]>[0]);
+				else if (current) this.ctx.ui.notify(`Review: another extension replaces the ${tool.name} tool, so its changes are not reviewed.`, "warning");
+			}
+			this.tracked = true;
+		}
+		await this.server.start();
+		this.changed();
+	}
+
+	async toggle(): Promise<void> {
+		const { review, ctx } = this;
+		if (!review.on) {
+			const problem = panes.unavailable();
+			if (problem) return ctx.ui.notify(`Review can't start: ${problem}.`, "error");
+			review.on = true;
+			review.save();
+			await this.start();
+			return ctx.ui.notify(`Review is on: the agent's edits wait for your approval. ${SHORTCUT} opens them.`, "info");
+		}
+		if (review.pending().length) {
+			const choice = await ctx.ui.select(`${this.count()} pending. Turn review off and`, ["Keep all", "Reject all", "Cancel"]);
+			if (choice !== "Keep all" && choice !== "Reject all") return;
+			// First, so that an agent at work adds nothing in the meantime.
+			review.on = false;
+			const { kept, failed } = await review.settleAll(choice === "Keep all" ? "accept" : "reject");
+			if (kept.length) ctx.ui.notify(`You had edited some of the rejected changes. Your text was kept in: ${kept.join(", ")}`, "warning");
+			if (failed.length) {
+				review.on = true;
+				review.save();
+				this.changed();
+				return ctx.ui.notify(`Review stays on, some changes could not be settled: ${failed.join("; ")}`, "error");
+			}
+		}
+		review.on = false;
+		await this.closePane();
+		this.server.stop();
+		review.save();
+		this.changed();
+		ctx.ui.notify("Review is off.", "info");
+	}
+
+	async end(reason: string): Promise<void> {
+		this.ended = true;
+		await this.queue;
+		if (reason !== "reload") await this.closePane();
+		this.server.stop();
+		this.review.save();
+	}
+
+	// ---- The pane ----
+
+	private count(): string {
+		const files = this.review.pending();
+		return `${plural(files.reduce((sum, it) => sum + it.changes, 0), "change")} in ${plural(files.length, "file")}`;
+	}
+
+	private state() {
+		return { t: "state", files: this.review.pending().map((it) => ({ ...it, label: label(it.path, this.ctx.cwd) })) };
+	}
+
+	private changed(): void {
+		if (this.ended) return;
+		const some = this.review.pending().length > 0;
+		this.ctx.ui.setStatus("review", some ? `review: ${this.count()}` : this.review.on ? "review: on" : undefined);
+		this.server.send(this.state());
+		if (some && this.review.on && !this.launched && this.ctx.mode === "tui" && !panes.unavailable()) {
+			this.launched = true;
+			// Ahead of time, so that it is ready when it is opened.
+			this.ensurePane().catch((error) => this.ctx.ui.notify(`The review pane did not start: ${messageOf(error)}`, "warning"));
+		}
+	}
+
+	private ensurePane(): Promise<PaneRef> {
+		const run = this.queue.then(async () => {
+			const known = this.review.pane;
+			if (known?.socket === this.server.path && (await panes.exists(known.block))) return known;
+			const nvim = find("nvim");
+			if (!nvim) throw new Error("nvim was not found");
+			// After the user's config has loaded. lazy.nvim resets the runtimepath, so this does not depend on it.
+			const command = [nvim, "-c", "lua dofile(vim.env.PNUT_REVIEW_LUA)"];
+			const pane = await panes.open(command, this.ctx.cwd, { PNUT_REVIEW_LUA: LUA, PNUT_REVIEW_SOCKET: this.server.path });
+			this.review.pane = { ...pane, socket: this.server.path };
+			this.review.save();
+			return this.review.pane;
+		});
+		this.queue = run.catch(() => {});
+		return run;
+	}
+
+	async open(): Promise<void> {
+		if (!this.review.pending().length) return this.ctx.ui.notify(this.review.on ? "Nothing to review." : "Review is off. /review turns it on.", "info");
+		const problem = panes.unavailable();
+		if (problem) return this.ctx.ui.notify(`The review can't open: ${problem}.`, "error");
+		await this.server.start();
+		this.launched = true;
+		const pane = await this.ensurePane();
+		if (this.server.isConnected) this.server.send({ t: "open" });
+		else this.openWhenConnected = true;
+		await panes.show(pane.layer);
+	}
+
+	/** Ask Neovim to quit. With unsaved changes it stays, and is shown. */
+	private async closePane(): Promise<void> {
+		const { pane } = this.review;
+		if (!pane) return;
+		if (this.server.isConnected) {
+			const stays = await new Promise<boolean>((done) => {
+				const timer = setTimeout(() => done(true), 2000);
+				this.closing = (it) => (clearTimeout(timer), done(it));
+				this.server.onEmpty = () => this.closing?.(false);
+				this.server.send({ t: "close" });
+			});
+			if (stays && (await panes.exists(pane.block))) {
+				await panes.show(pane.layer, false).catch(() => {});
+				this.ctx.ui.notify("The review pane has unsaved changes, so it stays open.", "warning");
+			}
+		}
+		this.review.pane = undefined;
+	}
+
+	private async handle(message: Record<string, any>): Promise<object | void> {
+		if (message.t === "view") return this.review.view(message.path, message.disk, message.text);
+		if (message.t === "act") return this.review.act(message as ActRequest);
+		if (message.t === "hide" && this.review.pane) return void (await panes.hide(this.review.pane.layer));
+		if (message.t === "dirty") this.closing?.(true);
+	}
+
+	// ---- Telling the agent ----
+
+	takeNote() {
+		return this.review.take(this.ctx.cwd, (id) => {
+			const entries = this.ctx.sessionManager.getEntries();
+			return entries.some((entry) => entry.type === "custom_message" && (entry.details as { id?: string } | undefined)?.id === id);
+		});
+	}
+}
+
+export default function pnutApproval(pi: ExtensionAPI): void {
+	let session: Session | undefined;
+
+	/** Run something for the user; errors become a notification. */
+	const run = (body: (session: Session) => Promise<void>) => async (ctx: ExtensionContext) => {
+		if (!session) return;
+		await body(session).catch((error) => ctx.ui.notify(`Review: ${messageOf(error)}`, "error"));
+	};
+	const toggle = run((it) => it.toggle());
+
+	pi.registerCommand("review", {
+		description: "Turn review of the agent's edits on or off for this session",
+		handler: (_args, ctx) => toggle(ctx),
+	});
+	pi.registerShortcut(SHORTCUT, { description: "Open the pending changes", handler: run((it) => it.open()) });
+
+	pi.on("session_start", async (event, ctx) => {
+		const from = shared.forked;
+		shared.forked = undefined;
+		const dir = reviewDir(ctx);
+		if (event.reason === "fork" && from && existsSync(from) && !existsSync(dir)) {
+			mkdirSync(dirname(dir), { recursive: true });
+			renameSync(from, dir);
+		}
+		session = new Session(pi, ctx);
+		if (session.review.on) await run((it) => it.start())(ctx);
+	});
+
+	pi.on("session_shutdown", async (event) => {
+		await session?.end(event.reason);
+		if (event.reason === "fork") shared.forked = session?.dir;
+		session = undefined;
+	});
+
+	// A rejection is added to a request that happens anyway. It never causes one.
+	pi.on("turn_end", (event, ctx) => {
+		const goesOn = event.outcome === "completed" && (event.toolResults.length > 0 || ctx.hasPendingMessages());
+		const note = goesOn ? session?.takeNote() : undefined;
+		if (note) return { entries: [...event.entries, { type: "custom_message", ...note }] };
+	});
+	pi.on("before_agent_start", () => {
+		const message = session?.takeNote();
+		if (message) return { message };
+	});
+}

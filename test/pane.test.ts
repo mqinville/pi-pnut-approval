@@ -895,6 +895,22 @@ test("in a reviewed file the keys are those of the review, also if the config ma
 	await until("the user's", async () => (await t.lua("return _G.other or ''")) === "global");
 });
 
+test("the keys stay those of the review when the agent's edit makes the file load again", async () => {
+	for (const event of ["FileType", "BufReadPost", "BufEnter"]) {
+		const t = await setup({ "a.lua": lines(1, 5), "b.txt": lines(1, 5) }, false, `let mapleader=' ' | filetype on | autocmd ${event} *.lua,lua nnoremap <buffer> <leader>ra :let g:other=1<lt>CR>`);
+		await t.edit("line 3\n", "three\n", "a.lua");
+		await t.open("a.lua");
+		await t.edit("line 1\n", "one\n", "a.lua");
+		await until("loaded again", async () => (await t.drawn()) === "+1, +3, -1 line 1, -3 line 3");
+		await t.keys(`:edit ${t.path("b.txt")}<CR>`);
+		await until("away", async () => (await t.name()) === "b.txt");
+		await t.open("a.lua");
+		await t.keys(" ra");
+		await until(`${event}: kept`, () => t.review.pending()[0]?.changes === 1);
+		assert.equal(await t.lua("return vim.g.other or 0"), 0);
+	}
+});
+
 test("the total stays the same from file to file when one change is undone by hand", async () => {
 	const t = await setup({ "a.txt": START, "b.txt": lines(1, 5) });
 	await t.edit("start", "START");
@@ -905,6 +921,11 @@ test("the total stays the same from file to file when one change is undone by ha
 	await until("one less", async () => (await t.bar()).includes("Change 1/2 "));
 	await t.keys("]r");
 	await until("the other file", async () => (await t.name()) === "b.txt" && (await t.bar()).includes("Change 2/2 "));
+	// Settled from pi while it is hidden, and then changed again.
+	await t.review.settleAll("accept", new Map([[t.path("a.txt"), t.review.files.get(t.path("a.txt"))!]]));
+	await until("only the other", async () => (await t.bar()).includes("Change 1/1 "));
+	await t.edit("keep", "KEEP");
+	await until("both", async () => /Change \d\/2 /.test(await t.bar()));
 });
 
 test("after :saveas the buffer is another file: its draft is not written to the old one", async () => {

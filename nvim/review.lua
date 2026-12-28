@@ -224,9 +224,9 @@ local function receive(line)
       local buf = api.nvim_win_get_buf(win)
       if M.bufs[buf] then M.refresh(buf) end
     end
-    -- What pi says about these depends on them.
+    -- What pi says about these, and the total here, depend on them.
     for buf, st in pairs(M.bufs) do
-      if st.reverted and vim.fn.bufwinid(buf) == -1 then M.refresh(buf) end
+      if (st.undone or 0) ~= 0 and vim.fn.bufwinid(buf) == -1 then M.refresh(buf) end
     end
     report()
   elseif message.t == "check" then
@@ -608,7 +608,7 @@ function M.refresh(buf, done)
     if reply.error then return notify(("%s: %s"):format(st.path, reply.error), "ERROR") end
     if reply.missing then return gone(buf) end
     if reply.disk then
-      st.reverted = false
+      st.reverted, st.undone = false, 0
       report()
       if sync(buf, reply.disk) then M.refresh(buf) end
       return
@@ -684,7 +684,8 @@ local function watch(buf, path)
     forget(buf)
     M.update_hints()
   end)
-  on("LspAttach", vim.schedule_wrap(function() bind(buf) end))
+  -- Whatever these make the config do comes first. A reload by sync() triggers most of them again.
+  on({ "BufReadPost", "FileType", "BufEnter", "LspAttach" }, vim.schedule_wrap(function() bind(buf) end))
   bind(buf)
   return true
 end

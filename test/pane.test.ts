@@ -20,7 +20,7 @@ after(() => cleanup.forEach((it) => it()));
 const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}\n`).join("");
 
 /** The real pane, connected to a real review. It has no screen, unless asked: then it runs in the terminal of another Neovim. */
-async function setup(files: Record<string, string>, screen = false) {
+async function setup(files: Record<string, string>, screen = false, config = "let mapleader=' '") {
 	const root = temp();
 	let server: PaneServer;
 	const messages: any[] = [];
@@ -44,7 +44,7 @@ async function setup(files: Record<string, string>, screen = false) {
 	const [edit, write] = trackedTools(root, review);
 	const ctx = { cwd: root } as any;
 	const address = join(root, "n");
-	const args = ["--clean", ...(screen ? [] : ["--headless"]), "--listen", address, "--cmd", "let mapleader=' '", "-c", "lua dofile(vim.env.PNUT_REVIEW_LUA)"];
+	const args = ["--clean", ...(screen ? [] : ["--headless"]), "--listen", address, "--cmd", config, "-c", "lua dofile(vim.env.PNUT_REVIEW_LUA)"];
 	const terminal = `call jobstart(json_decode($PNUT_TEST_PANE), {'pty': v:true, 'width': 100, 'height': 40, 'env': {'TERM': 'xterm-256color'}})`;
 	const child = spawn(nvim, screen ? ["--clean", "--headless", "-c", terminal] : args, {
 		env: { ...process.env, PNUT_REVIEW_LUA: LUA, PNUT_REVIEW_SOCKET: join(root, "s"), PNUT_TEST_PANE: JSON.stringify([nvim, ...args]), XDG_STATE_HOME: root },
@@ -107,6 +107,22 @@ async function setup(files: Record<string, string>, screen = false) {
 					if m[4].virt_text then out[#out + 1] = vim.trim(m[4].virt_text[1][1]) end
 				end
 				return table.concat(out, '|')`),
+		/** The line above the text in the current window, as it is shown. */
+		bar: () => lua("return vim.api.nvim_eval_statusline(vim.wo.winbar, { use_winbar = true, maxwidth = 1000 }).str"),
+		/** The rows of the screen, without what is blank at the end. */
+		rows: () =>
+			lua(`vim.cmd("redraw!")
+				local rows = {}
+				for r = 1, vim.o.lines do
+					rows[r] = ""
+					for c = 1, vim.o.columns do rows[r] = rows[r] .. vim.fn.screenstring(r, c) end
+					rows[r] = rows[r]:gsub("%s+$", "")
+				end
+				return rows`) as Promise<string[]>,
+		/** The text of the buffer, with the spaces inside a key as normal ones. */
+		help: async () => (await t.buffer()).replaceAll("\u00a0", " "),
+		size: (columns: number, rows: number) => lua(`vim.o.columns = ${columns}; vim.o.lines = ${rows}`),
+		float: () => lua("return vim.api.nvim_win_get_config(0).relative ~= ''"),
 		open: async (name = "a.txt") => {
 			server.send({ t: "open" });
 			await until("the file is shown", async () => (await t.name()) === name && (await t.drawn()));
@@ -594,6 +610,199 @@ test("quits when asked, but not with unsaved changes", async () => {
 	await t.keys("u");
 	t.send({ t: "close" });
 	await until("quit", t.exited);
+});
+
+const three = async (config?: string) => {
+	const t = await setup({ "a.txt": lines(1, 30), "b.txt": lines(1, 5) }, false, config);
+	await t.edit("line 3\n", "three\n");
+	await t.edit("line 20\n", "twenty\n");
+	await t.edit("line 5\n", "five\n", "b.txt");
+	return t;
+};
+const ACTIONS = "Space ra keep · Space rr undo · Space r? help";
+
+test("a line above the text shows the progress over all files, and the main keys", async () => {
+	const t = await three();
+	const shows = (what: string, bar: string) => until(`${what}: ${bar}`, async () => (await t.bar()) === ` ${bar}`);
+	await t.open();
+	await shows("opened", `Change 1/3 · file 1/2 · ${ACTIONS}`);
+	await t.keys("]r");
+	await shows("next", `Change 2/3 · file 1/2 · ${ACTIONS}`);
+	await t.keys("gg");
+	await shows("beside a change", "3 pending · file 1/2 · ]r next · Space r? help");
+	await t.keys("]r]r]r");
+	await shows("next file", `Change 3/3 · file 2/2 · ${ACTIONS}`);
+	await t.edit("line 1\n", "one\n", "b.txt");
+	await shows("the agent goes on", `Change 4/4 · file 2/2 · ${ACTIONS}`);
+	await t.keys(" rA");
+	await shows("a file is settled", `Change 1/2 · file 1/1 · ${ACTIONS}`);
+	await t.keys(" rr");
+	await shows("a change is settled", `Change 1/1 · file 1/1 · ${ACTIONS}`);
+	await t.keys(" ra");
+	await shows("done", "Nothing pending · Space rq chat · Space r? help");
+	await until("said", async () => (await t.said()) === "Nothing left to review. Space rq goes back to the chat.");
+	await t.edit("line 9\n", "nine\n");
+	await until("pending again", async () => /^ 1 pending|^ Change 1\/1/.test(await t.bar()));
+
+	// A window with no room for it.
+	await t.keys(":split<CR>:resize 1<CR>");
+	await until("one line", async () => (await t.lua("return vim.fn.winheight(0)")) === 1);
+	await t.keys("G:close<CR>");
+	assert.equal(await t.lua("return vim.v.errmsg"), "");
+
+	// Only where a file is reviewed.
+	await t.keys(":split | enew<CR>");
+	await until("another buffer", async () => (await t.name()) === "" && (await t.bar()) === "");
+	await t.keys(":quit<CR>");
+	await until("still there", async () => /1/.test(await t.bar()));
+	assert.equal(await t.lua("return vim.go.winbar"), "");
+	assert.equal(await t.lua("return vim.o.statusline == vim.api.nvim_get_option_info2('statusline', {}).default"), true);
+});
+
+test("the line above the text gets shorter in a narrow window, and covers nothing", async () => {
+	const t = await three();
+	await t.open();
+	for (const [columns, bar] of [
+		[80, `Change 1/3 · file 1/2 · ${ACTIONS}`],
+		[60, "Change 1/3 · file 1/2 · Space r? help"],
+		[34, "Change 1/3 · Space r? help"],
+		[24, "1/3 · Space r? help"],
+		[16, "1/3 · Space r?"],
+		[12, "Space r?"],
+	] as const) {
+		await t.size(columns, 12);
+		await until(`${columns}: ${bar}`, async () => (await t.bar()) === ` ${bar}`);
+		t.send({ t: "open" });
+		await until("opened again", async () => {
+			const rows = await t.rows();
+			return rows[0] === ` ${bar}` && rows.some((it) => it.startsWith("line 3")) && rows.some((it) => it.startsWith("three"));
+		});
+	}
+});
+
+test("a removed first line stays in view below the line above the text", async () => {
+	const t = await setup({ "a.txt": lines(1, 30) });
+	await t.edit("line 1\nline 2\n", "one\n");
+	await t.size(60, 12);
+	await t.open();
+	await until("in view", async () => (await t.rows()).slice(1, 4).map((it) => it.slice(0, 6)).join() === "line 1,line 2,one  1");
+});
+
+test("the keys are shown as they are mapped", async () => {
+	for (const [config, key] of [
+		["let g:unused = 1", "\\ra"],
+		["let mapleader = ''", "\\ra"],
+		["let mapleader = ','", ",ra"],
+		["let mapleader = '%'", "%ra"],
+		["let mapleader = '<'", "<ra"],
+		["let mapleader = '|'", "|ra"],
+		['let mapleader = "\\<C-g>"', "<C-G>ra"],
+		['let mapleader = "\\<F5>"', "<F5>ra"],
+	]) {
+		const t = await setup({ "a.txt": lines(1, 5) }, false, config);
+		await t.edit("line 3\n", "three\n");
+		await t.open();
+		await until(`${config}: ${key}`, async () => (await t.bar()).includes(` · ${key} keep · `));
+		const help = key.replace(/ra$/, "r?").replace(/^<(?=r)/, "<lt>");
+		await t.keys(help);
+		await until(`${config}: help`, t.float);
+		assert.ok((await t.help()).includes(` ${key} `));
+	}
+});
+
+test("a winbar of the user's own stays, and the hint is in the text instead", async () => {
+	for (const late of [false, true]) {
+		const t = await three(`let mapleader=' ' | ${late ? "" : "set winbar=MINE%m"}`);
+		if (late) await t.open();
+		if (late) await t.lua("vim.o.winbar = 'MINE%m'");
+		if (late) await t.keys("]r[r");
+		t.send({ t: "open" });
+		const hint = `-3 Change 1/3 · file 1/2 · ${ACTIONS}`;
+		await until("hint", async () => (await t.drawn()).includes(hint));
+		assert.equal(await t.lua("return vim.wo.winbar"), "MINE%m");
+		assert.match(await t.drawn(), /Change 2\/3 · file 1\/2/);
+		await t.size(24, 12);
+		await until("narrow", async () => (await t.drawn()).includes("-3 1/3 · Space r? help"));
+		await until("in view", async () => {
+			const rows = await t.rows();
+			const at = rows.findIndex((it) => it.startsWith("three"));
+			if (at < 2) t.send({ t: "open" });
+			return at > 1 && rows[at - 1].trim() === "1/3 · Space r? help";
+		});
+		await t.size(100, 12);
+		await t.keys(" ra");
+		await until("counts on", async () => (await t.drawn()).includes(`-20 Change 1/2 · file 1/2 · ${ACTIONS}`));
+		await t.keys(" ra");
+		await until("next file", async () => (await t.name()) === "b.txt" && (await t.drawn()).includes("Change 1/1 · file 1/1"));
+		await t.keys(" ra");
+		await until("done", async () => /Nothing left to review\. Space rq/.test(await t.said()));
+		assert.equal(await t.lua("return vim.wo.winbar"), "MINE%m");
+		await t.lua("vim.o.winbar = ''");
+	}
+});
+
+test("help lists every key of the review, and tells Undo from u", async () => {
+	const t = await three();
+	await t.open();
+	await t.keys(" r?");
+	await until("help", t.float);
+	const text = await t.help();
+	const mapped = await t.lua(`local out = {}
+		for _, it in ipairs(vim.api.nvim_get_keymap("n")) do
+			if it.lhs:match("^ r") or it.lhs == "]r" or it.lhs == "[r" then out[#out + 1] = { it.lhs, it.desc } end
+		end
+		return out`);
+	assert.equal(mapped.length, 10);
+	for (const [lhs, desc] of mapped) assert.match(text, new RegExp(`^ ${lhs.replace(/^ /, "Space ").replace(/[[\]?]/g, "\\$&")} +${desc}$`, "m"));
+	assert.match(text, /^ u +.*your own typing/m);
+	assert.match(text, /^ Undo +puts back .*your text/m);
+
+	// The keys that decide only close it: it was in front of the code.
+	for (const key of ["q", "<Esc>", " r?", " ra", " rr", " rA", " rR", " rc"]) {
+		if (!(await t.float())) await t.keys(" r?");
+		await until("open", t.float);
+		await t.keys(key);
+		await until(`${key} closes it`, async () => !(await t.float()));
+	}
+	await new Promise((done) => setTimeout(done, 100));
+	assert.equal(t.review.pending().reduce((sum, it) => sum + it.changes, 0), 3);
+	assert.equal(await t.said(), "");
+	// The others work from there.
+	await t.keys(" r?");
+	await until("open", t.float);
+	await t.keys("]r");
+	await until("moved", async () => !(await t.float()) && (await t.line()) === "twenty");
+	await t.keys(" r?");
+	await until("open", t.float);
+	await t.keys(" rq");
+	await until("back to the chat", () => t.messages.some((it) => it.t === "hide"));
+	assert.equal(await t.float(), false);
+
+	// pi opens a file while help is in front: not inside it.
+	await t.keys(" r?");
+	await until("open", t.float);
+	t.send({ t: "open", path: t.path("b.txt") });
+	await until("the file", async () => (await t.name()) === "b.txt" && (await t.line()) === "five");
+	assert.equal(await t.lua("return #vim.api.nvim_list_wins()"), 1);
+});
+
+test("help fits in a small window, also when that gets smaller", async () => {
+	const t = await three();
+	await t.open();
+	await t.keys(" r?");
+	await until("help", t.float);
+	for (const [columns, rows] of [[80, 24], [40, 20], [24, 14], [12, 6]]) {
+		await t.size(columns, rows);
+		await until(`${columns}x${rows}`, async () => {
+			if (!(await t.float())) return false;
+			const [width, height, row, col] = await t.lua("local c = vim.api.nvim_win_get_config(0); return { c.width, c.height, c.row, c.col }");
+			return width > 0 && height > 0 && row >= 0 && col >= 0 && col + width + 2 <= columns && row + height + 2 <= rows - 1;
+		});
+		assert.match((await t.rows()).join("\n"), /Space\u00a0ra/);
+	}
+	// All of it can be reached.
+	await t.keys("G");
+	assert.equal(await t.lua("return vim.fn.line('.') == vim.fn.line('$')"), true);
 });
 
 test("merge: both sides, and mine where they overlap", async () => {

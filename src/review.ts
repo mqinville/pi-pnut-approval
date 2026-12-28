@@ -3,7 +3,7 @@ import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readF
 import { writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { type Change, fold, type Rec, record, restored, same, settle } from "./changes.ts";
+import { type Change, fold, type Rec, record, restored, same, settle, settleEvery } from "./changes.ts";
 import { split } from "./lines.ts";
 import { type Note, noteText } from "./notes.ts";
 import type { PaneRef } from "./rex.ts";
@@ -325,24 +325,20 @@ export class Review {
 		return this.track(withFileMutationQueue(path, async () => {
 			const seen = await this.see(path, text);
 			if (!seen.rec || seen.disk === null || seen.token !== token || !seen.rec.changes[change]) return { stale: true };
-			const which = scope === "file" ? seen.rec.changes.map((_, i) => i) : [change];
-			return this.settle(path, seen.rec, seen.disk, which, action, comment);
+			return this.settle(path, seen.rec, seen.disk, scope === "file" ? "every" : change, action, comment);
 		}));
 	}
 
 	/** Runs right after the file was read, without giving up control in between. */
-	private settle(path: string, rec: Rec, disk: string, which: number[], action: Action, comment?: string): ActReply {
-		const notes: Note[] = [];
-		let now: Rec | undefined = rec;
-		for (const index of [...which].reverse()) {
-			if (action === "reject") notes.unshift(describe(path, rec, rec.changes[index], comment));
-			now = settle(now!, index, action);
-		}
+	private settle(path: string, rec: Rec, disk: string, which: number | "every", action: Action, comment?: string): ActReply {
+		const changes = which === "every" ? rec.changes : [rec.changes[which]];
+		const notes = action === "reject" ? changes.map((it) => describe(path, rec, it, comment)) : [];
+		const now = which === "every" ? settleEvery(rec, action) : settle(rec, which, action);
 		const content = now ? now.last.join("") : null;
 		if (content === null) unlinkSync(path);
 		else if (content !== disk) writeFileSync(path, content, "utf-8");
 		this.keep(path, now);
-		this.notes.push(...notes);
+		for (const note of notes) this.notes.push(note);
 		this.save();
 		this.changed();
 		return { ok: true, ...(content === null ? { missing: true } : { disk: content }), kept: notes.some((it) => it.kept) };
@@ -405,7 +401,7 @@ export class Review {
 					// Every edit makes a new record.
 					if (shown && rec !== shown.get(path)) return void changed.push(path);
 					if (disk === null) this.keep(path, undefined);
-					else if (this.settle(path, rec, disk, rec.changes.map((_, i) => i), action).kept) kept.push(path);
+					else if (this.settle(path, rec, disk, "every", action).kept) kept.push(path);
 				} catch (error) {
 					// Keeping a file as it is does not need to read it, if it could not be read when the user was asked either.
 					const rec = this.files.get(path);
@@ -422,7 +418,7 @@ export class Review {
 	/** The message that tells the agent about rejections, if there are any. `delivered` looks for an earlier one. */
 	take(cwd: string, delivered: (id: string) => boolean) {
 		if (!this.sent && !this.notes.length) return undefined;
-		if (this.sent && !delivered(this.sent.id)) this.notes.unshift(...this.sent.notes);
+		if (this.sent && !delivered(this.sent.id)) this.notes = [...this.sent.notes, ...this.notes];
 		this.sent = this.notes.length ? { id: randomUUID(), notes: this.notes } : undefined;
 		this.notes = [];
 		this.save();

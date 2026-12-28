@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -81,6 +81,26 @@ test("check: no answer, a late one, a wrong one or a closed connection is never 
 	const stopped = await setup();
 	await stopped.client(() => void stopped.server.stop());
 	await assert.rejects(stopped.server.check("/a", 5000), /did not answer/);
+});
+
+test("restart reclaims only a review socket in the temporary folder, never a file or a link", async () => {
+	const dir = temp();
+	const file = join(dir, "pnut-1-12345678.sock");
+	const link = join(dir, "pnut-2-12345678.sock");
+	writeFileSync(file, "unrelated");
+	symlinkSync(file, link);
+	for (const old of [file, link, join(temp(), "pnut-3-12345678.sock")]) {
+		const path = join(dir, "current.sock");
+		const server = new PaneServer(path, async () => {}, () => {});
+		try {
+			await server.start(old);
+			assert.equal(server.path, path);
+			assert.equal(readFileSync(file, "utf8"), "unrelated");
+			assert.ok(existsSync(link));
+		} finally {
+			server.stop();
+		}
+	}
 });
 
 test("a pane is gone only if Rex says so", async () => {

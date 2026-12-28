@@ -1,14 +1,14 @@
-import { chmodSync, existsSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { basename, dirname } from "node:path";
 
 type Message = Record<string, any>;
 
-const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
-
-/** Whether a path is one of ours that nobody listens at any more. */
+/** Only reclaim stale sockets, never an unrelated file at the remembered path. */
 function abandoned(path: string): Promise<boolean> {
-	if (!/^pnut-\d+-[0-9a-f]{8}\.sock$/.test(basename(path)) || !existsSync(dirname(path))) return Promise.resolve(false);
+	const stat = lstatSync(path, { throwIfNoEntry: false });
+	if (!stat) return Promise.resolve(true);
+	if (!stat.isSocket() || stat.uid !== process.getuid?.()) return Promise.resolve(false);
 	return new Promise((done) => {
 		const socket = connect(path, () => (socket.destroy(), done(false)));
 		socket.on("error", (error: NodeJS.ErrnoException) => done(error.code === "ENOENT" || error.code === "ECONNREFUSED"));
@@ -23,6 +23,7 @@ export class PaneServer {
 	private sockets = new Set<Socket>();
 	private checks = new Map<number, { waiting: Set<Socket>; dirty: boolean; done: (dirty?: boolean) => void }>();
 	private lastCheck = 0;
+	private connecting = new Set<(connected: boolean) => void>();
 	/** Called when the last connection closes. */
 	onEmpty?: () => void;
 	private readonly handle: (message: Message) => Promise<Message | void>;
@@ -47,8 +48,11 @@ export class PaneServer {
 	}
 
 	private async listen(old?: string): Promise<void> {
-		if (old && old !== this.path && (await abandoned(old))) this.path = old;
-		rmSync(this.path, { force: true });
+		if (old && old !== this.path && dirname(old) === dirname(this.path) && /^pnut-\d+-[0-9a-f]{8}\.sock$/.test(basename(old)) && (await abandoned(old))) this.path = old;
+		if (lstatSync(this.path, { throwIfNoEntry: false })) {
+			if (!(await abandoned(this.path))) throw new Error(`Review socket path is already in use: ${this.path}`);
+			unlinkSync(this.path);
+		}
 		const server = createServer((socket) => this.accept(socket));
 		this.server = server;
 		await new Promise<void>((done, fail) => server.once("error", fail).listen(this.path, done));
@@ -58,6 +62,7 @@ export class PaneServer {
 
 	private accept(socket: Socket): void {
 		this.sockets.add(socket);
+		for (const done of this.connecting) done(true);
 		socket.setEncoding("utf8");
 		socket.on("error", () => {});
 		socket.on("close", () => {
@@ -66,6 +71,7 @@ export class PaneServer {
 		});
 		const parts: string[] = [];
 		socket.on("data", (data: string) => {
+			if (!this.sockets.has(socket)) return;
 			const lines = data.split("\n");
 			while (lines.length > 1) {
 				const line = parts.splice(0).join("") + lines.shift();
@@ -83,7 +89,8 @@ export class PaneServer {
 		} catch {
 			return;
 		}
-		if (message?.t === "checked") return this.checked(socket, message);
+		if (!message || typeof message !== "object") return;
+		if (message.t === "checked") return this.checked(socket, message);
 		const reply = await this.handle(message).catch((error) => ({ error: error instanceof Error ? error.message : String(error) }));
 		if (message.id !== undefined && socket.writable) socket.write(`${JSON.stringify({ ...reply, id: message.id })}\n`);
 	}
@@ -94,8 +101,16 @@ export class PaneServer {
 
 	/** Wait for a pane that is about to connect. */
 	async connection(ms: number): Promise<boolean> {
-		for (const end = Date.now() + ms; !this.isConnected && Date.now() < end; ) await sleep(25);
-		return this.isConnected;
+		if (this.isConnected) return true;
+		return new Promise<boolean>((resolve) => {
+			const done = (connected: boolean) => {
+				this.connecting.delete(done);
+				clearTimeout(timer);
+				resolve(connected);
+			};
+			const timer = setTimeout(() => done(false), ms);
+			this.connecting.add(done);
+		});
 	}
 
 	/**
@@ -128,6 +143,7 @@ export class PaneServer {
 	}
 
 	stop(): void {
+		for (const done of this.connecting) done(false);
 		for (const check of [...this.checks.values()]) check.done();
 		for (const socket of this.sockets) socket.end();
 		this.sockets.clear();

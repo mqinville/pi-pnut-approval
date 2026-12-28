@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { sha } from "../src/review.ts";
+import { Review, sha } from "../src/review.ts";
 import { temp, until } from "./helpers.ts";
 
 process.env.PI_CODING_AGENT_DIR = temp();
@@ -28,7 +28,7 @@ const edit = (oldText: string, newText: string, path = "a.txt") => fauxToolCall(
 const calls = (...it: any[]) => fauxAssistantMessage(it, { stopReason: "toolUse" });
 
 /** A real pi session with a scripted model, and a stand-in for Neovim. */
-async function setup() {
+async function setup(more: object = {}) {
 	const cwd = temp();
 	const faux = fauxProvider({ provider: "faux" });
 	const statuses: Record<string, string | undefined> = {};
@@ -51,12 +51,17 @@ async function setup() {
 		resourceLoader: loader,
 		sessionManager: pi.SessionManager.create(cwd, join(cwd, "sessions")),
 		settingsManager: pi.SettingsManager.inMemory({ compaction: { enabled: false } }),
+		...more,
 	});
 	const ui: any = {
 		notify: (text: string) => said.push(text),
 		setStatus: (key: string, text?: string) => (statuses[key] = text),
 		setWidget: (_key: string, make?: (tui: any, theme: any) => any) => (box = make?.({ requestRender() {} }, theme)),
-		select: async () => answers.shift(),
+		select: async (title: string) => {
+			said.push(title);
+			const answer = answers.shift();
+			return typeof answer === "function" ? answer() : answer;
+		},
 		confirm: async (...text: string[]) => {
 			said.push(text.join(" "));
 			const answer = answers.shift();
@@ -294,5 +299,337 @@ test("Keep all and Undo all", async () => {
 	await t.session.prompt("/review nonsense");
 	assert.match(t.said.at(-1)!, /Usage/);
 	assert.equal(t.status(), "review: on");
+	t.session.dispose();
+});
+
+const write = (path: string, content: string) => fauxToolCall("write", { path, content });
+const read = (t: { cwd: string }, path: string) => (existsSync(join(t.cwd, path)) ? readFileSync(join(t.cwd, path), "utf8") : undefined);
+
+/** Something that a test finishes when it wants to. */
+function deferred<T = void>() {
+	let done!: (value: T) => void;
+	const promise = new Promise<T>((it) => (done = it));
+	return { promise, done };
+}
+
+type Setup = Awaited<ReturnType<typeof setup>>;
+
+/** Have the agent make these calls in one turn. */
+function agent(t: Setup, ...it: any[]) {
+	t.faux.appendResponses([calls(...it), fauxAssistantMessage("done")]);
+	return t.session.prompt("go");
+}
+
+/** Type /review, and leave its question open. */
+async function ask(t: Setup) {
+	const answer = deferred<string>();
+	const asked = deferred();
+	t.answers.push(() => (asked.done(), answer.promise));
+	const toggled = t.session.prompt("/review");
+	await Promise.race([asked.promise, toggled.then(() => assert.fail("it did not ask"))]);
+	return { answer: async (choice: string) => (answer.done(choice), await toggled) };
+}
+
+for (const choice of ["Keep all", "Reject all"]) {
+	test(`turning off, ${choice}: what the agent does while the question is open stays pending, and review stays on`, async () => {
+		const t = await setup();
+		t.put(lines(1, 9));
+		await t.session.prompt("/review");
+		await agent(t, edit("line 3\n", "three\n"), write("b.txt", "b\n"));
+		const question = await ask(t);
+		await agent(t, edit("line 7\n", "seven\n"), write("c.txt", "c\n"));
+		await question.answer(choice);
+		// b.txt is as it was in the question. a.txt has changed and c.txt is new.
+		assert.equal(read(t, "b.txt"), choice === "Keep all" ? "b\n" : undefined);
+		assert.equal(t.get(), lines(1, 9).replace("line 3", "three").replace("line 7", "seven"));
+		assert.equal(read(t, "c.txt"), "c\n");
+		assert.equal(t.status(), "review: 3 changes in 2 files");
+		assert.match(t.said.at(-1)!, /Review stays on/);
+		assert.match(t.said.at(-1)!, /a\.txt/);
+
+		// The mode is what it says, also after a reload.
+		await t.session.reload();
+		assert.equal(t.status(), "review: 3 changes in 2 files");
+		await agent(t, edit("line 5\n", "five\n"));
+		assert.equal(t.status(), "review: 4 changes in 2 files");
+
+		// Asked again, with everything in the question, it goes off and stays off.
+		t.answers.push(choice);
+		await t.session.prompt("/review");
+		assert.equal(t.status(), undefined);
+		assert.equal(read(t, "c.txt"), choice === "Keep all" ? "c\n" : undefined);
+		if (choice === "Reject all") assert.equal(t.get(), lines(1, 9));
+		await t.session.reload();
+		assert.equal(t.status(), undefined);
+		await agent(t, edit("line 1\n", "one\n"));
+		assert.equal(t.status(), undefined);
+		t.session.dispose();
+	});
+
+	test(`turning off, ${choice}: a write under way when the answer comes is reviewed`, async () => {
+		const t = await setup();
+		await t.session.prompt("/review");
+		await agent(t, write("a.txt", "a\n"));
+		const question = await ask(t);
+		const original = Review.prototype.write;
+		const entered = deferred();
+		// It now waits, to see whether an editor is saving the missing file.
+		Review.prototype.write = function (path, content) {
+			const run = original.call(this, path, content);
+			entered.done();
+			return run;
+		};
+		try {
+			const working = agent(t, write("b.txt", "b\n"));
+			await entered.promise;
+			await question.answer(choice);
+			await working;
+		} finally {
+			Review.prototype.write = original;
+		}
+		assert.equal(read(t, "a.txt"), choice === "Keep all" ? "a\n" : undefined);
+		assert.equal(read(t, "b.txt"), "b\n");
+		assert.equal(t.status(), "review: 1 change in 1 file");
+		await agent(t, write("c.txt", "c\n"));
+		assert.equal(t.status(), "review: 2 changes in 2 files", "still on");
+		t.session.dispose();
+	});
+}
+
+test("turning off with nothing pending, while a write is under way: it is reviewed", async () => {
+	const t = await setup();
+	await t.session.prompt("/review");
+	const original = Review.prototype.write;
+	const entered = deferred();
+	Review.prototype.write = function (path, content) {
+		const run = original.call(this, path, content);
+		entered.done();
+		return run;
+	};
+	try {
+		const working = agent(t, write("b.txt", "b\n"));
+		await entered.promise;
+		await t.session.prompt("/review");
+		await working;
+	} finally {
+		Review.prototype.write = original;
+	}
+	assert.equal(t.status(), "review: 1 change in 1 file");
+	assert.match(t.said.at(-1)!, /Review stays on/);
+	t.session.dispose();
+});
+
+test("turning off, Cancel: nothing is settled, whatever happened in the meantime", async () => {
+	const t = await setup();
+	await t.session.prompt("/review");
+	await agent(t, write("a.txt", "a\n"));
+	for (const answer of ["Cancel", undefined]) {
+		const question = await ask(t);
+		await agent(t, write("b.txt", `${answer}\n`));
+		await question.answer(answer as string);
+		assert.equal(read(t, "b.txt"), `${answer}\n`);
+		assert.equal(t.status(), "review: 2 changes in 2 files");
+	}
+	await t.session.reload();
+	assert.equal(t.status(), "review: 2 changes in 2 files");
+	t.session.dispose();
+});
+
+test("turning off: the user's save before the question is part of it, one during it is not", async () => {
+	const t = await setup();
+	t.put(lines(1, 9));
+	await t.session.prompt("/review");
+	await agent(t, edit("line 3\n", "three\n"));
+	t.put(t.get().replace("line 9", "mine"));
+	const question = await ask(t);
+	t.put(t.get().replace("line 8", "mine too"));
+	const now = t.get();
+	await question.answer("Reject all");
+	assert.equal(t.get(), now);
+	assert.equal(t.status(), "review: 1 change in 1 file");
+	t.put(t.get().replace("line 7", "and this"));
+	t.answers.push("Reject all");
+	await t.session.prompt("/review");
+	assert.equal(t.get(), lines(1, 6) + "and this\nmine too\nmine\n");
+	assert.equal(t.status(), undefined);
+	t.session.dispose();
+});
+
+test("turning off: what can't be settled stays pending, with review on", async () => {
+	const t = await setup();
+	t.put(lines(1, 9));
+	await t.session.prompt("/review");
+	await agent(t, edit("line 3\n", "three\n"), write("b.txt", "b\n"));
+	chmodSync(t.file, 0o400);
+	t.answers.push("Reject all");
+	await t.session.prompt("/review");
+	assert.match(t.said.at(-1)!, /Review stays on/);
+	assert.match(t.said.at(-1)!, /EACCES/);
+	assert.equal(read(t, "b.txt"), undefined);
+	assert.equal(t.status(), "review: 1 change in 1 file");
+	await t.session.reload();
+	assert.equal(t.status(), "review: 1 change in 1 file");
+	// Unreadable before the question: keeping it does not need to read it, so there is always a way out.
+	chmodSync(t.file, 0o600);
+	const bytes = Buffer.from("caf\xe9\n", "latin1");
+	const question = await ask(t);
+	writeFileSync(t.file, bytes);
+	await question.answer("Keep all");
+	assert.equal(t.status(), "review: 1 change in 1 file", "it became unreadable after the question");
+	t.answers.push("Keep all");
+	await t.session.prompt("/review");
+	assert.equal(t.status(), undefined);
+	assert.deepEqual(readFileSync(t.file), bytes);
+	t.session.dispose();
+});
+
+test("a question that outlives a reload settles nothing", async () => {
+	for (const command of ["/review", "/review undo"]) {
+		const t = await setup();
+		await t.session.prompt("/review");
+		await agent(t, write("a.txt", "a\n"));
+		const asked = deferred();
+		const answer = deferred<any>();
+		t.answers.push(() => (asked.done(), answer.promise));
+		const old = t.session.prompt(command);
+		await asked.promise;
+		await t.session.reload();
+		answer.done(command === "/review" ? "Reject all" : true);
+		await old;
+		assert.equal(read(t, "a.txt"), "a\n", command);
+		assert.equal(t.status(), "review: 1 change in 1 file");
+		await agent(t, write("b.txt", "b\n"));
+		await t.session.reload();
+		assert.equal(t.status(), "review: 2 changes in 2 files", command);
+		t.session.dispose();
+	}
+});
+
+test("a reload waits for a settlement that has begun", async () => {
+	const t = await setup();
+	t.put(lines(1, 9));
+	await t.session.prompt("/review");
+	await agent(t, edit("line 3\n", "three\n"), write("b.txt", "b\n"));
+	const question = await ask(t);
+	// Hold up the settlement of a.txt.
+	const held = deferred();
+	const holding = deferred();
+	const holder = pi.withFileMutationQueue(t.file, () => (holding.done(), held.promise));
+	await holding.promise;
+	const answered = question.answer("Reject all");
+	await new Promise((done) => setTimeout(done, 20));
+	let reloaded = false;
+	const reload = t.session.reload().then(() => (reloaded = true));
+	await new Promise((done) => setTimeout(done, 200));
+	const early = reloaded;
+	held.done();
+	await Promise.all([holder, answered, reload]);
+	assert.equal(early, false);
+	assert.equal(t.get(), lines(1, 9));
+	assert.equal(read(t, "b.txt"), undefined);
+	const saved = () => JSON.parse(readFileSync(join(t.cwd, "sessions", "artifacts", t.session.sessionId, "review", "state.json"), "utf8"));
+	assert.deepEqual([saved().on, saved().files, saved().notes.length], [false, [], 2], "off, as was asked; the agent still has to be told");
+	await agent(t, edit("line 1\n", "one\n"));
+	assert.ok(!existsSync(join(t.cwd, "sessions", "artifacts", t.session.sessionId, "review")), "told, and nothing was recorded");
+	t.session.dispose();
+});
+
+test("a reload waits for an action of the pane that is under way, so it can't write over the new session's review", async () => {
+	const t = await setup();
+	t.put(lines(1, 9));
+	await t.session.prompt("/review");
+	await agent(t, edit("line 3\n", "three\n"));
+	const { token } = await t.ask({ t: "view", path: t.file });
+	const original = Review.prototype.act;
+	const entered = deferred();
+	const held = deferred();
+	const holding = deferred();
+	const holder = pi.withFileMutationQueue(t.file, () => (holding.done(), held.promise));
+	await holding.promise;
+	let acted!: Promise<unknown>;
+	Review.prototype.act = function (request) {
+		acted = original.call(this, request);
+		entered.done();
+		return acted as ReturnType<typeof original>;
+	};
+	let early: boolean;
+	try {
+		// The reply may not arrive: the connection closes.
+		void t.ask({ t: "act", path: t.file, token, action: "reject", scope: "file" }).catch(() => {});
+		await entered.promise;
+		let reloaded = false;
+		const reload = t.session.reload().then(() => (reloaded = true));
+		await new Promise((done) => setTimeout(done, 200));
+		early = reloaded;
+		// Without waiting, the new session records this first, and the old action then saves without it.
+		if (early) await agent(t, write("b.txt", "b\n"));
+		held.done();
+		await Promise.all([holder, acted, reload]);
+		if (!early) await agent(t, write("b.txt", "b\n"));
+	} finally {
+		Review.prototype.act = original;
+	}
+	await new Promise((done) => setTimeout(done, 50));
+	const saved = JSON.parse(readFileSync(join(t.cwd, "sessions", "artifacts", t.session.sessionId, "review", "state.json"), "utf8"));
+	assert.deepEqual(saved.files.map((it: any) => it.path), [join(t.cwd, "b.txt")]);
+	assert.equal(early, false);
+	assert.equal(t.get(), lines(1, 9));
+	t.session.dispose();
+});
+
+test("a saved review that can't be read stays available after reloads and a fork", async () => {
+	const t = await setup();
+	const dir = join(t.cwd, "sessions", "artifacts", t.session.sessionId, "review");
+	await t.session.reload({
+		beforeSessionStart: async () => {
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(join(dir, "state.json"), "{");
+		},
+	});
+	const place = t.said.at(-1)!.match(/The old one is in (.+)$/)![1];
+	await t.session.reload();
+	assert.equal(readFileSync(place, "utf8"), "{");
+
+	// A fork takes the review along, but not this.
+	await t.session.prompt("/review");
+	await agent(t, write("a.txt", "a\n"));
+	await t.session.extensionRunner.emit({ type: "session_shutdown", reason: "fork" });
+	const fork = await setup({ sessionStartEvent: { type: "session_start", reason: "fork" } });
+	assert.equal(fork.status(), "review: 1 change in 1 file");
+	assert.equal(readFileSync(place, "utf8"), "{");
+	assert.deepEqual(readdirSync(dir), ["state.json.bad"]);
+	assert.deepEqual(readdirSync(join(fork.cwd, "sessions", "artifacts", fork.session.sessionId, "review")), ["state.json"]);
+	fork.session.dispose();
+	t.session.dispose();
+});
+
+test("turning off: a file that was missing and is back is still pending", async () => {
+	const t = await setup();
+	t.put(lines(1, 9));
+	await t.session.prompt("/review");
+	await agent(t, edit("line 3\n", "three\n"));
+	const text = t.get();
+	unlinkSync(t.file);
+	await t.ask({ t: "view", path: t.file });
+	assert.equal(t.status(), "review: on");
+	t.put(text);
+	const question = await ask(t);
+	assert.match(t.said.at(-1)!, /1 change in 1 file pending/);
+	await question.answer("Reject all");
+	assert.equal(t.get(), lines(1, 9));
+	assert.equal(t.status(), undefined);
+
+	// Missing for good: there is nothing to settle, and nothing comes back with the next /review.
+	await t.session.prompt("/review");
+	await agent(t, edit("line 3\n", "three\n"));
+	unlinkSync(t.file);
+	await t.ask({ t: "view", path: t.file });
+	await t.session.prompt("/review");
+	assert.equal(t.status(), undefined);
+	await t.session.prompt("/review");
+	t.put("other\n");
+	await agent(t, edit("other\n", "OTHER\n"));
+	await t.act("reject");
+	assert.equal(t.get(), "other\n");
 	t.session.dispose();
 });

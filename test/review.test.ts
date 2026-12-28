@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { type Action, Review, sha, type View } from "../src/review.ts";
 import { trackedTools } from "../src/tools.ts";
-import { temp } from "./helpers.ts";
+import { temp, until } from "./helpers.ts";
 
 function setup() {
 	const root = temp();
@@ -403,6 +403,41 @@ test("turning it off: keep all or reject all", async () => {
 	assert.ok(!existsSync(join(t.root, "state")), "nothing is left behind");
 });
 
+test("turning off waits for a write under way, and refuses while something is pending", async () => {
+	const t = setup();
+	const write = t.write("new\n");
+	await until("the write has begun", () => (t.review as any).busy.size);
+	assert.equal(await t.review.turnOff(), false);
+	await write;
+	assert.equal(t.count(), "1");
+	assert.equal(t.open().on, true);
+	await t.act("accept");
+	assert.equal(await t.review.turnOff(), true);
+	assert.ok(!existsSync(join(t.root, "state")));
+
+	// A look at a missing file that is under way does not bring its review back either.
+	t.review.on = true;
+	await t.write("newer\n");
+	unlinkSync(t.file);
+	await t.review.settleAll("accept", new Map());
+	const view = t.review.view(t.file, undefined);
+	while (!(await t.review.turnOff())) await view;
+	await view;
+	assert.equal(t.review.files.size, 0);
+});
+
+test("idle: an action under way is finished and saved", async () => {
+	const t = setup();
+	t.put(lines(1, 9));
+	await t.edit("line 3\n", "three\n");
+	const { token } = await t.review.view(t.file, undefined);
+	const act = t.review.act({ path: t.file, token, action: "reject", scope: "file" });
+	await t.review.idle();
+	assert.equal(t.get(), lines(1, 9));
+	assert.equal(t.open().pending().length, 0);
+	assert.ok((await act).ok);
+});
+
 test("notes name the change and the comment, and are sent again if they did not arrive", async () => {
 	const t = setup();
 	t.put(lines(1, 9));
@@ -446,6 +481,73 @@ test("a broken state file is put aside", async () => {
 	mkdirSync(join(t.root, "state"));
 	t.put('{"on":true,"files":[]}', join(t.root, "state", "state.json"));
 	assert.equal(t.open().take(t.root, () => false), undefined);
+});
+
+test("what was put aside stays where the warning says, also when it happens again", async () => {
+	const t = setup();
+	const dir = join(t.root, "state");
+	const state = join(dir, "state.json");
+	mkdirSync(dir);
+	const broken = ["{", "[1", "\xff{"];
+	const places: string[] = [];
+	for (const [i, text] of broken.entries()) {
+		writeFileSync(state, text, { mode: 0o644 });
+		const review = t.open();
+		assert.equal(t.warnings.length, i + 1);
+		places.push(t.warnings.at(-1)!.match(/The old one is in (.+)$/)![1]);
+		assert.ok(!existsSync(state));
+		// Shutdown, empty and off; then once more after it was used.
+		review.save();
+		review.on = true;
+		review.save();
+		assert.equal(statSync(state).mode & 0o777, 0o600);
+		review.on = false;
+		review.save();
+		assert.ok(!existsSync(state), "the empty state itself is cleaned up");
+		t.open().save();
+		assert.equal(t.warnings.length, i + 1, "and it is not reported again");
+	}
+	assert.equal(places[0], `${state}.bad`);
+	assert.equal(new Set(places).size, broken.length);
+	for (const [i, place] of places.entries()) {
+		assert.equal(t.get(place), broken[i]);
+		assert.equal(statSync(place).mode & 0o777, 0o600);
+	}
+});
+
+test("cleaning up leaves files that are not the review's", async () => {
+	const t = setup();
+	const dir = join(t.root, "state");
+	t.review.save();
+	t.put("someone's\n", join(dir, "other.txt"));
+	t.review.on = false;
+	t.review.save();
+	assert.deepEqual(readdirSync(dir), ["other.txt"]);
+	unlinkSync(join(dir, "other.txt"));
+	t.review.save();
+	assert.ok(!existsSync(dir));
+	t.review.save();
+	assert.deepEqual(t.warnings, []);
+});
+
+test("a broken state file that can't be put aside is not overwritten", async () => {
+	const t = setup();
+	const dir = join(t.root, "state");
+	const state = join(dir, "state.json");
+	mkdirSync(dir);
+	t.put("{", state);
+	chmodSync(dir, 0o500);
+	const review = t.open();
+	assert.match(t.warnings.at(-1)!, /could not be moved/);
+	assert.doesNotMatch(t.warnings.at(-1)!, /The old one is in/);
+	review.on = true;
+	review.save();
+	assert.match(t.warnings.at(-1)!, /not saved/);
+	assert.equal(t.get(state), "{");
+	chmodSync(dir, 0o700);
+	review.save();
+	assert.equal(t.get(`${state}.bad`), "{");
+	assert.equal(t.open().on, true);
 });
 
 test("a file that an editor is saving right now is not taken for missing or cut short", async () => {

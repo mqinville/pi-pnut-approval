@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
@@ -91,6 +91,24 @@ async function readSettled(path: string, last?: string[]): Promise<string | null
 	return text;
 }
 
+/** Remove a folder if nothing is in it. */
+function removeEmpty(dir: string): void {
+	try {
+		rmdirSync(dir);
+	} catch (error) {
+		if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code!)) throw error;
+	}
+}
+
+/** Give the saved review in one folder to another, if that has none. What was put aside stays where the user was told. */
+export function moveState(from: string, to: string): void {
+	const [source, target] = [join(from, "state.json"), join(to, "state.json")];
+	if (!existsSync(source) || existsSync(target)) return;
+	mkdirSync(to, { recursive: true, mode: 0o700 });
+	renameSync(source, target);
+	removeEmpty(from);
+}
+
 /** The files under review in a session, and the only code that settles changes on disk. See docs/protocol.md. */
 export class Review {
 	on = false;
@@ -102,7 +120,13 @@ export class Review {
 	notes: Note[] = [];
 	/** The last message to the agent, until it is seen in the session. */
 	private sent?: { id: string; notes: Note[] };
+	/** Writes, views and actions that are under way. */
+	private readonly busy = new Set<Promise<unknown>>();
+	/** What could not be read when it was last looked at. */
+	private readonly unreadable = new WeakSet<Rec>();
 	private readonly file: string;
+	/** Why the saved state can't be read, while it is still in the way. */
+	private broken?: string;
 	private readonly changed: () => void;
 	private readonly warn: (message: string) => void;
 
@@ -123,15 +147,49 @@ export class Review {
 			this.notes = saved.notes ?? [];
 			this.sent = saved.sent;
 		} catch (error) {
-			warn(`The saved review can't be read, so it starts empty: ${(error as Error).message}. The old one is in ${this.file}.bad`);
-			renameSync(this.file, `${this.file}.bad`);
+			this.broken = (error as Error).message;
+			try {
+				this.putAside();
+			} catch (error) {
+				warn(`The saved review can't be read, so it starts empty: ${this.broken}. It could not be moved out of the way, so nothing is saved: ${(error as Error).message}`);
+			}
+		}
+	}
+
+	/** Move a state file that can't be read to a name that is not taken, and say where it is. */
+	private putAside(): void {
+		if (this.broken !== undefined && !existsSync(this.file)) this.broken = undefined;
+		if (this.broken === undefined) return;
+		for (let i = 0; ; i++) {
+			const place = `${this.file}.bad${i ? `.${i}` : ""}`;
+			try {
+				// Takes the name, or fails if it exists. Renaming alone would replace what is there.
+				closeSync(openSync(place, "wx", 0o600));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+				throw error;
+			}
+			try {
+				chmodSync(this.file, 0o600);
+				renameSync(this.file, place);
+			} catch (error) {
+				rmSync(place, { force: true });
+				throw error;
+			}
+			this.warn(`The saved review can't be read, so it starts empty: ${this.broken}. The old one is in ${place}`);
+			this.broken = undefined;
+			return;
 		}
 	}
 
 	save(): void {
 		const dir = dirname(this.file);
 		try {
-			if (!this.on && !this.files.size && !this.notes.length && !this.sent && !this.pane) return rmSync(dir, { recursive: true, force: true });
+			this.putAside();
+			if (!this.on && !this.files.size && !this.notes.length && !this.sent && !this.pane) {
+				for (const file of [this.file, `${this.file}.new`]) rmSync(file, { force: true });
+				return removeEmpty(dir);
+			}
 			const files = [...this.files].map(([path, { created, base, last, changes }]) => ({
 				path,
 				created,
@@ -166,9 +224,24 @@ export class Review {
 		else this.files.delete(path);
 	}
 
+	private track<T>(run: Promise<T>): Promise<T> {
+		this.busy.add(run);
+		const done = () => void this.busy.delete(run);
+		run.then(done, done);
+		return run;
+	}
+
+	/** Wait for what is under way. Until then it can still change the review, and save it. */
+	async idle(): Promise<void> {
+		while (this.busy.size) await Promise.allSettled(this.busy);
+	}
+
 	/** Write a file for the agent and record the change. pi's tools call this while they hold the file's mutation queue. */
-	async write(path: string, content: string): Promise<void> {
-		if (!this.on) return writeFile(path, content, "utf-8");
+	write(path: string, content: string): Promise<void> {
+		return this.on ? this.track(this.reviewed(path, content)) : writeFile(path, content, "utf-8");
+	}
+
+	private async reviewed(path: string, content: string): Promise<void> {
 		const key = canonical(path);
 		const known = this.files.get(key);
 		let before: string | null | undefined;
@@ -231,7 +304,7 @@ export class Review {
 	}
 
 	view(path: string, basedOn: string | undefined, text?: string): Promise<View> {
-		return withFileMutationQueue(path, async () => {
+		return this.track(withFileMutationQueue(path, async () => {
 			try {
 				const { disk, rec, token } = await this.see(path, text);
 				if (disk === null) return { token, changes: [], created: false, missing: true };
@@ -244,17 +317,17 @@ export class Review {
 			} catch (error) {
 				return { token: "", changes: [], created: false, error: (error as Error).message };
 			}
-		});
+		}));
 	}
 
 	/** Accept or reject what a view showed. Does nothing if the file, or the review of it, is not as shown any more. */
 	act({ path, token, action, scope, change = 0, text, comment }: ActRequest): Promise<ActReply> {
-		return withFileMutationQueue(path, async () => {
+		return this.track(withFileMutationQueue(path, async () => {
 			const seen = await this.see(path, text);
 			if (!seen.rec || seen.disk === null || seen.token !== token || !seen.rec.changes[change]) return { stale: true };
 			const which = scope === "file" ? seen.rec.changes.map((_, i) => i) : [change];
 			return this.settle(path, seen.rec, seen.disk, which, action, comment);
-		});
+		}));
 	}
 
 	/** Runs right after the file was read, without giving up control in between. */
@@ -273,6 +346,42 @@ export class Review {
 		this.save();
 		this.changed();
 		return { ok: true, ...(content === null ? { missing: true } : { disk: content }), kept: notes.some((it) => it.kept) };
+	}
+
+	/** Take what others did to the files into the review, so that a question about it counts what is there. */
+	async refresh(paths: Iterable<string> = this.files.keys()): Promise<void> {
+		for (const path of [...paths]) {
+			await withFileMutationQueue(path, async () => {
+				try {
+					const { rec } = await this.look(path);
+					if (rec) this.unreadable.delete(rec);
+				} catch {
+					// There is something, so it is not missing.
+					this.gone.delete(path);
+					const rec = this.files.get(path);
+					if (rec) this.unreadable.add(rec);
+				}
+			});
+		}
+	}
+
+	/**
+	 * Turn the review off, unless something is pending. Returns whether it is off. Edits are recorded until then: a write
+	 * that began earlier is waited for, and nothing can come between the last check and the switch.
+	 */
+	async turnOff(): Promise<boolean> {
+		await this.refresh(this.gone);
+		while (this.busy.size && !this.pending().length) await Promise.allSettled(this.busy);
+		if (this.pending().length) {
+			this.changed();
+			return false;
+		}
+		// Only files that are missing are left. Without review their baselines would go out of date.
+		this.files.clear();
+		this.gone.clear();
+		this.on = false;
+		this.save();
+		return true;
 	}
 
 	/** The review as it is now, for settleAll(). */
@@ -298,8 +407,9 @@ export class Review {
 					if (disk === null) this.keep(path, undefined);
 					else if (this.settle(path, rec, disk, rec.changes.map((_, i) => i), action).kept) kept.push(path);
 				} catch (error) {
-					// Keeping a file as it is does not need to read it.
-					if (action === "accept" && !shown) this.keep(path, undefined);
+					// Keeping a file as it is does not need to read it, if it could not be read when the user was asked either.
+					const rec = this.files.get(path);
+					if (action === "accept" && (!shown || (rec && rec === shown.get(path) && this.unreadable.has(rec)))) this.keep(path, undefined);
 					else failed.push(`${path}: ${(error as Error).message}`);
 				}
 			});

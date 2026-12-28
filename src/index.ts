@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ReviewBox } from "./box.ts";
+import type { Rec } from "./changes.ts";
 import { label } from "./notes.ts";
 import { find, hidePane, openPane, type PaneRef, paneExists, showPane, unavailable } from "./rex.ts";
-import { type ActRequest, Review } from "./review.ts";
+import { type ActRequest, moveState, Review } from "./review.ts";
 import { PaneServer } from "./server.ts";
 import { trackedTools } from "./tools.ts";
 
@@ -45,8 +45,11 @@ class Session {
 	private openWhenConnected?: object;
 	private redrawBox?: () => void;
 	private ended = false;
+	private stopped = false;
 	private closing?: (stays: boolean) => void;
 	private queue: Promise<unknown> = Promise.resolve();
+	/** Settling, or turning on or off: end() waits for it. Not for a question to the user, which may never be answered. */
+	private work: Promise<unknown> = Promise.resolve();
 
 	constructor(pi: ExtensionAPI, ctx: ExtensionContext) {
 		this.pi = pi;
@@ -83,34 +86,67 @@ class Session {
 
 	async toggle(): Promise<void> {
 		const { review, ctx } = this;
-		if (!review.on) {
-			const problem = panes.unavailable();
-			if (problem) return ctx.ui.notify(`Review can't start: ${problem}.`, "error");
-			review.on = true;
-			review.save();
-			await this.start();
-			return ctx.ui.notify(`Review is on. Agent edits apply immediately. ${SHORTCUT} opens review.`, "info");
-		}
-		if (review.pending().length) {
+		if (this.settling) return ctx.ui.notify("The pending changes are being settled already.", "info");
+		this.settling = true;
+		try {
+			if (!review.on) return await this.busy(this.turnOn());
+			await this.busy(review.refresh());
+			if (this.ended) return;
+			// What the question is about. From here on it may change, or grow.
+			const shown = review.snapshot();
+			if (!shown.size) return await this.busy(this.turnOff());
 			const choice = await ctx.ui.select(`${this.count()} pending. Turn review off and`, ["Keep all", "Reject all", "Cancel"]);
-			if (choice !== "Keep all" && choice !== "Reject all") return;
-			// First, so that an agent at work adds nothing in the meantime.
-			review.on = false;
-			const { kept, failed } = await review.settleAll(choice === "Keep all" ? "accept" : "reject");
-			if (kept.length) ctx.ui.notify(`You had edited some of the rejected changes. Your text was kept in: ${kept.join(", ")}`, "warning");
-			if (failed.length) {
-				review.on = true;
-				review.save();
-				this.changed();
-				return ctx.ui.notify(`Review stays on, some changes could not be settled: ${failed.join("; ")}`, "error");
-			}
+			// After a reload, another Session has the review.
+			if (this.ended || (choice !== "Keep all" && choice !== "Reject all")) return;
+			await this.busy(this.turnOff(choice === "Keep all" ? "accept" : "reject", shown));
+		} finally {
+			this.settling = false;
 		}
-		review.on = false;
+	}
+
+	private busy<T>(run: Promise<T>): Promise<T> {
+		this.work = run.catch(() => {});
+		return run;
+	}
+
+	private async turnOn(): Promise<void> {
+		const { review, ctx } = this;
+		const problem = panes.unavailable();
+		if (problem) return ctx.ui.notify(`Review can't start: ${problem}.`, "error");
+		review.on = true;
+		review.save();
+		await this.start();
+		ctx.ui.notify(`Review is on. Agent edits apply immediately. ${SHORTCUT} opens review.`, "info");
+	}
+
+	/** Settle what was in `shown`, and turn review off if nothing else is pending. */
+	private async turnOff(action?: "accept" | "reject", shown?: Map<string, Rec>): Promise<void> {
+		const { review, ctx } = this;
+		const problems = action && shown ? await this.settle(action, shown) : [];
+		if (!(await review.turnOff())) {
+			problems.push(`Review stays on, with ${this.count()} still pending. /review asks again.`);
+			return ctx.ui.notify(problems.join("\n"), "warning");
+		}
 		await this.closePane();
 		this.server.stop();
 		review.save();
 		this.changed();
+		if (problems.length) ctx.ui.notify(problems.join("\n"), "warning");
 		ctx.ui.notify("Review is off.", "info");
+	}
+
+	/**
+	 * Settle what the user was asked about, for every bulk action. Returns what to tell the user. What it leaves alone
+	 * stays pending, and then review stays on.
+	 */
+	private async settle(action: "accept" | "reject", shown: Map<string, Rec>): Promise<string[]> {
+		const { kept, changed, failed } = await this.review.settleAll(action, shown);
+		const names = (paths: string[]) => paths.map((it) => label(it, this.ctx.cwd)).join(", ");
+		return [
+			kept.length && `You had edited some of these changes, so your text was kept in: ${names(kept)}`,
+			changed.length && `Changed in the meantime, so still pending: ${names(changed)}`,
+			failed.length && `Not settled: ${failed.join("; ")}`,
+		].filter((it) => typeof it === "string");
 	}
 
 	/** "Keep all" and "Undo all". Applies to what is pending now, not to what the agent adds in the meantime. */
@@ -118,22 +154,16 @@ class Session {
 		const { review, ctx } = this;
 		const shown = review.snapshot();
 		if (!shown.size) return ctx.ui.notify("Nothing to review.", "info");
-		if (this.settling) return;
+		if (this.settling || this.ended) return;
 		this.settling = true;
 		try {
 			const count = this.count();
 			if (action === "reject") {
 				const created = this.files().filter((it) => it.created);
 				const text = created.length ? `New files are deleted: ${created.map((it) => it.label).join(", ")}` : "The files go back to how they were before the agent's edits. Your own edits stay.";
-				if (!(await ctx.ui.confirm(`Undo ${count}?`, text))) return;
+				if (!(await ctx.ui.confirm(`Undo ${count}?`, text)) || this.ended) return;
 			}
-			const { kept, changed, failed } = await review.settleAll(action, shown);
-			const names = (paths: string[]) => paths.map((it) => label(it, ctx.cwd)).join(", ");
-			const problems = [
-				kept.length && `You had edited some of these changes, so your text was kept in: ${names(kept)}`,
-				changed.length && `Changed in the meantime, so still pending: ${names(changed)}`,
-				failed.length && `Not settled: ${failed.join("; ")}`,
-			].filter(Boolean);
+			const problems = await this.busy(this.settle(action, shown));
 			if (problems.length) ctx.ui.notify(problems.join("\n"), "warning");
 			else ctx.ui.notify(`${action === "accept" ? "Kept" : "Undid"} ${count}.`, "info");
 		} finally {
@@ -143,9 +173,13 @@ class Session {
 
 	async end(reason: string): Promise<void> {
 		this.ended = true;
+		await this.work;
 		await this.queue;
 		if (reason !== "reload") await this.closePane();
 		this.server.stop();
+		this.stopped = true;
+		// Otherwise it would write over what the next Session saves.
+		await this.review.idle();
 		this.review.save();
 	}
 
@@ -249,6 +283,7 @@ class Session {
 	}
 
 	private async handle(message: Record<string, any>): Promise<object | void> {
+		if (this.stopped) return;
 		if (message.t === "view") return this.review.view(message.path, message.disk, message.text);
 		if (message.t === "act") return this.review.act(message as ActRequest);
 		if (message.t === "hide" && this.review.pane) return void (await panes.hide(this.review.pane.layer));
@@ -300,10 +335,7 @@ export default function pnutApproval(pi: ExtensionAPI): void {
 		const { forked: from, left } = shared;
 		shared.forked = shared.left = undefined;
 		const dir = reviewDir(ctx);
-		if (event.reason === "fork" && from && existsSync(from) && !existsSync(dir)) {
-			mkdirSync(dirname(dir), { recursive: true });
-			renameSync(from, dir);
-		}
+		if (event.reason === "fork" && from) moveState(from, dir);
 		session = new Session(pi, ctx);
 		if (left) ctx.ui.notify(`Still pending in the session you left: ${left}. /resume it to review them.`, "info");
 		if (session.review.on) await run((it) => it.start())(ctx);

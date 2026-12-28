@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { type Action, moveState, Review, sha, type View } from "../src/review.ts";
 import { trackedTools } from "../src/tools.ts";
-import { temp, until } from "./helpers.ts";
+import { deferred, temp, turn } from "./helpers.ts";
 
 function setup() {
 	const root = temp();
@@ -403,39 +404,61 @@ test("turning it off: keep all or reject all", async () => {
 	assert.ok(!existsSync(join(t.root, "state")), "nothing is left behind");
 });
 
-test("turning off waits for a write under way, and refuses while something is pending", async () => {
+test("turning off waits for a write under way, and refuses while something is pending", async ({ mock }) => {
 	const t = setup();
-	const write = t.write("new\n");
-	await until("the write has begun", () => (t.review as any).busy.size);
-	assert.equal(await t.review.turnOff(), false);
+	// The write waits to see whether an editor is saving the missing file, until the test lets time pass.
+	mock.timers.enable({ apis: ["setTimeout"] });
+	const write = t.review.write(t.file, "new\n");
+	let answered = false;
+	const off = t.review.turnOff().finally(() => (answered = true));
+	await turn();
+	assert.equal(answered, false);
+	mock.timers.runAll();
+	assert.equal(await off, false);
 	await write;
+	mock.timers.reset();
 	assert.equal(t.count(), "1");
 	assert.equal(t.open().on, true);
 	await t.act("accept");
 	assert.equal(await t.review.turnOff(), true);
 	assert.ok(!existsSync(join(t.root, "state")));
-
-	// A look at a missing file that is under way does not bring its review back either.
-	t.review.on = true;
-	await t.write("newer\n");
-	unlinkSync(t.file);
-	await t.review.settleAll("accept", new Map());
-	const view = t.review.view(t.file, undefined);
-	while (!(await t.review.turnOff())) await view;
-	await view;
-	assert.equal(t.review.files.size, 0);
 });
 
-test("idle: an action under way is finished and saved", async () => {
+test("turning off: a look at a missing file that is under way does not bring its review back", async () => {
 	const t = setup();
 	t.put(lines(1, 9));
 	await t.edit("line 3\n", "three\n");
-	const { token } = await t.review.view(t.file, undefined);
-	const act = t.review.act({ path: t.file, token, action: "reject", scope: "file" });
-	await t.review.idle();
-	assert.equal(t.get(), lines(1, 9));
-	assert.equal(t.open().pending().length, 0);
-	assert.ok((await act).ok);
+	unlinkSync(t.file);
+	await t.review.view(t.file, undefined);
+	const view = t.review.view(t.file, undefined);
+	assert.equal(await t.review.turnOff(), true);
+	assert.equal((await view).missing, true);
+	assert.equal(t.review.files.size, 0);
+	assert.ok(!existsSync(join(t.root, "state")));
+});
+
+test("idle: a view or an action under way is finished and saved", async () => {
+	for (const kind of ["view", "act"]) {
+		const t = setup();
+		t.put(lines(1, 9));
+		await t.edit("line 3\n", "three\n");
+		const { token } = await t.review.view(t.file, undefined);
+		const [holding, held] = [deferred(), deferred()];
+		const holder = withFileMutationQueue(t.file, () => (holding.done(), held.promise));
+		await holding.promise;
+		// The user undoes the change by hand: a view notices, and saves that.
+		if (kind === "view") t.put(lines(1, 9));
+		const run = kind === "view" ? t.review.view(t.file, undefined) : t.review.act({ path: t.file, token, action: "reject", scope: "file" });
+		let idle = false;
+		const waiting = t.review.idle().then(() => (idle = true));
+		await turn();
+		assert.equal(idle, false, kind);
+		held.done();
+		await waiting;
+		assert.equal(t.get(), lines(1, 9));
+		assert.equal(t.open().pending().length, 0, kind);
+		await Promise.all([run, holder]);
+	}
 });
 
 test("notes name the change and the comment, and are sent again if they did not arrive", async () => {

@@ -186,6 +186,33 @@ test("a rejection during the last answer, or while idle, waits for the next mess
 	t.session.dispose();
 });
 
+test("feedback on very many changes is short, waits for the next message and starts nothing", async () => {
+	const t = await setup();
+	const text = (word: string) => Array.from({ length: 1000 }, (_, i) => `same${i}\n${word}${i}\n`).join("");
+	t.put(text("before"));
+	await t.session.prompt("/review");
+	const seen: string[][] = [];
+	t.faux.setResponses([
+		calls(fauxToolCall("write", { path: "a.txt", content: text("after") })),
+		fauxAssistantMessage("done"),
+		(context) => (seen.push(t.text(context)), fauxAssistantMessage("ok")),
+	]);
+	await t.session.prompt("go");
+	t.answers.push(true);
+	await t.session.prompt("/review undo");
+	await new Promise((done) => setTimeout(done, 200));
+	assert.equal(t.get(), text("before"));
+	assert.equal(t.faux.state.callCount, 2);
+	assert.ok(t.session.isIdle);
+	await t.session.prompt("next");
+	assert.equal(t.faux.state.callCount, 3);
+	const told = seen[0].filter((it) => it.includes("rejected the following"));
+	assert.equal(told.length, 1);
+	assert.match(told[0], /1,000 rejected changes in 1 file\b/);
+	assert.ok(told[0].length <= 16_000);
+	t.session.dispose();
+});
+
 test("review, notes and mode survive /reload", async () => {
 	const t = await setup();
 	t.put(lines(1, 9));

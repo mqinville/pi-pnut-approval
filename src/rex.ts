@@ -31,7 +31,7 @@ function rex(args: string[]): Promise<any> {
 	if (!program) return Promise.reject(new Error("the rex command was not found"));
 	return new Promise((done, fail) =>
 		execFile(program, args, { timeout: 15_000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
-			if (error) return fail(new Error(stderr.replace(/^Error:\s*/, "").trim() || error.message));
+			if (error) return fail(Object.assign(new Error(stderr.replace(/^Error:\s*/, "").trim() || error.message), { status: error.code }));
 			done(stdout.trim() ? JSON.parse(stdout) : undefined);
 		}),
 	);
@@ -70,8 +70,12 @@ export async function hidePane(layer: string): Promise<void> {
 	await call("session.focus_block", { block_id: self() });
 }
 
-export const paneExists = (block: string) =>
-	rex(["block", "inspect", block, "--json"]).then(
+/** Looks in all sessions, because a pane can be moved to another one. Throws if Rex can't say. */
+export const paneExists = (block: string): Promise<boolean> =>
+	rex(["block", "inspect", "-s", block, block, "--json"]).then(
 		() => true,
-		() => false,
+		(error) => {
+			if (error.status === 3 && error.message.startsWith(`block target "${block}" not found`)) return false;
+			throw error;
+		},
 	);

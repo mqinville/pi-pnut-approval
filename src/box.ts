@@ -8,6 +8,8 @@ export interface BoxFile {
 	added: number;
 	removed: number;
 	created: boolean;
+	/** The unsaved text in the pane has none of the changes any more, but the file has. */
+	reverted?: boolean;
 }
 
 const ROWS = 6;
@@ -54,7 +56,10 @@ export class ReviewBox implements Component {
 		const out = [edge("╭") + line(title, ` ${size({ added: sum("added"), removed: sum("removed") })} ${edge("─")}`, "─") + edge("╮")];
 		for (const it of this.shown(files)) {
 			const note = `${it.created ? "new, " : ""}${it.changes} change${it.changes === 1 ? "" : "s"}`;
-			out.push(edge("│") + line(` ${it.label} `, `${theme.fg("dim", note)}  ${size(it)} `, " ") + edge("│"));
+			const row = (note: string) => `${theme.fg("dim", note)}  ${size(it)} `;
+			const long = row(`${note}, reverted in buffer, not saved`);
+			const fits = visibleWidth(long) + Math.min(visibleWidth(it.label) + 2, 20) <= inner;
+			out.push(edge("│") + line(` ${it.label} `, it.reverted && fits ? long : row(note), " ") + edge("│"));
 		}
 		const more = files.length - this.shown(files).length;
 		if (more) out.push(edge("│") + line(theme.fg("dim", ` … ${more} more files`), "", " ") + edge("│"));

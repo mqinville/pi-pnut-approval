@@ -6,6 +6,7 @@ local api, uv = vim.api, vim.uv
 local ns = api.nvim_create_namespace("pnut_review")
 local group = api.nvim_create_augroup("pnut_review", {})
 local ORPHAN_MS = 60000
+local REVERTED = "Reverted in buffer; save to resolve on disk."
 local ALONE = "pi is not connected. If it is reloading, try again in a moment."
 local STALE = "The file changed since it was shown, so nothing was done. Look again."
 
@@ -143,6 +144,53 @@ local function unsaved()
   return false
 end
 
+--- The path of a file without links, also if the file itself does not exist.
+local function real(name)
+  local dir = uv.fs_realpath(vim.fs.dirname(name))
+  return uv.fs_realpath(name) or (dir and vim.fs.joinpath(dir, vim.fs.basename(name))) or name
+end
+
+--- Whether a buffer has text of a file that is not in the file, whatever its flag says.
+local function drafted(path)
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    local st, name = M.bufs[buf], api.nvim_buf_get_name(buf)
+    if api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" and name ~= "" and (st and st.path == path or name == path or real(name) == path) then
+      if vim.bo[buf].modified or (st and serialize(buf) ~= st.disk) then return true end
+    end
+  end
+  return false
+end
+
+--- Tell pi which buffers have unsaved text, if that is something new.
+local reported
+local function report()
+  if not pipe then return end
+  local files = {}
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    if api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified and vim.bo[buf].buftype == "" then
+      local st = M.bufs[buf]
+      files[#files + 1] = { path = st and st.path or api.nvim_buf_get_name(buf), reverted = st and st.reverted or nil }
+    end
+  end
+  local message = vim.json.encode({ t = "drafts", files = files }) .. "\n"
+  if message == reported then return end
+  reported = message
+  pipe:write(message)
+end
+
+--- Go to unsaved text, for when nothing is pending.
+local function open_draft()
+  if vim.fn.mode() ~= "n" then vim.cmd("stopinsert") end
+  local bufs = api.nvim_list_bufs()
+  table.insert(bufs, 1, api.nvim_get_current_buf())
+  for _, buf in ipairs(bufs) do
+    if api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified and vim.bo[buf].buftype == "" then
+      if buf ~= api.nvim_get_current_buf() then vim.cmd("buffer " .. buf) end
+      return notify("Nothing is pending, but this text is not saved.")
+    end
+  end
+end
+
 local function receive(line)
   local message = vim.json.decode(line, { luanil = { object = true, array = true } })
   if message.id then
@@ -155,6 +203,17 @@ local function receive(line)
       local buf = api.nvim_win_get_buf(win)
       if M.bufs[buf] then M.refresh(buf) end
     end
+    -- What pi says about these depends on them.
+    for buf, st in pairs(M.bufs) do
+      if st.reverted and vim.fn.bufwinid(buf) == -1 then M.refresh(buf) end
+    end
+    report()
+  elseif message.t == "check" then
+    local dirty
+    if message.path then dirty = drafted(message.path) else dirty = unsaved() end
+    if pipe then pipe:write(vim.json.encode({ t = "checked", check = message.check, dirty = dirty }) .. "\n") end
+  elseif message.t == "open" and message.draft then
+    open_draft()
   elseif message.t == "open" then
     local file = M.files[1]
     for _, it in ipairs(M.files) do
@@ -182,7 +241,7 @@ local function connect()
   end
   new:connect(vim.env.PNUT_REVIEW_SOCKET, function(err)
     if err then return retry() end
-    pipe = new
+    pipe, reported = new, nil
     local rest = ""
     new:read_start(function(failed, data)
       if failed or not data then return retry() end
@@ -352,15 +411,20 @@ function M.refresh(buf, done)
     if reply.error then return notify(("%s: %s"):format(st.path, reply.error), "ERROR") end
     if reply.missing then return gone(buf) end
     if reply.disk then
+      st.reverted = false
+      report()
       if sync(buf, reply.disk) then M.refresh(buf) end
       return
     end
     if api.nvim_buf_get_changedtick(buf) ~= tick then return M.refresh(buf) end
     st.token, st.changes, st.created, st.tick, st.text = reply.token, reply.changes, reply.created, tick, text
     draw(buf)
+    local before = st.reverted
+    st.reverted = text ~= st.disk and #reply.changes == 0 and (reply.onDisk or 0) > 0
+    report()
     local callback = st.done
     st.done = nil
-    if callback then callback() end
+    if callback then callback() elseif st.reverted and not before then notify(REVERTED, "WARN") end
   end)
 end
 
@@ -459,6 +523,7 @@ function M.open_file(file, index)
   M.refresh(buf, function()
     if api.nvim_get_current_buf() ~= buf then return end
     local count = #M.bufs[buf].changes
+    if M.bufs[buf].reverted then notify(REVERTED, "WARN") end
     go(buf, index < 0 and count + 1 + index or math.min(index, count))
   end)
 end
@@ -494,6 +559,7 @@ function M.act(action, scope, comment, shown)
   local buf = api.nvim_get_current_buf()
   local st = M.bufs[buf]
   if not st and blocked[buf] then return explain(blocked[buf]) end
+  if st and st.reverted then return notify(REVERTED, "WARN") end
   if not st or #st.changes == 0 then return notify("No pending change in this file.", "WARN") end
   if st.acting then return end
   if not pipe then return notify(ALONE, "WARN") end
@@ -588,6 +654,8 @@ api.nvim_create_autocmd({ "BufUnload", "BufFilePost" }, {
   group = group,
   callback = function(ev) baselines[ev.buf], blocked[ev.buf] = nil, nil end,
 })
+-- Afterwards, because an unloaded buffer still counts as loaded until then.
+api.nvim_create_autocmd({ "BufModifiedSet", "BufUnload" }, { group = group, callback = vim.schedule_wrap(report) })
 -- What the user's config has opened already.
 for _, buf in ipairs(api.nvim_list_bufs()) do remember(buf) end
 

@@ -1,18 +1,14 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
-import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
-import { find } from "../src/rex.ts";
 import { Review } from "../src/review.ts";
 import { PaneServer } from "../src/server.ts";
 import { trackedTools } from "../src/tools.ts";
-import { temp, until } from "./helpers.ts";
+import { nvim, remote, temp, until } from "./helpers.ts";
 
-const run = promisify(execFile);
-const nvim = find("nvim")!;
 const LUA = fileURLToPath(new URL("../nvim/review.lua", import.meta.url));
 const cleanup: (() => void)[] = [];
 after(() => cleanup.forEach((it) => it()));
@@ -53,10 +49,7 @@ async function setup(files: Record<string, string>, screen = false) {
 	let exited = false;
 	child.on("exit", () => (exited = true));
 	cleanup.push(() => (child.kill("SIGKILL"), server.stop()));
-	const lua = async (code: string) => {
-		const { stdout, stderr } = await run(nvim, ["--server", address, "--remote-expr", `luaeval('vim.json.encode({(function() ${code.replaceAll("'", "''")} end)()})')`], { timeout: 5000 });
-		return JSON.parse((stdout || stderr).trim())[0];
-	};
+	const { lua, keys } = remote(address);
 	await until("nvim connects", () => server.isConnected);
 	await lua("_G.said = {}; vim.notify = function(m) table.insert(_G.said, m) end; vim.o.columns = 100; vim.o.lines = 40");
 	const t = {
@@ -68,6 +61,10 @@ async function setup(files: Record<string, string>, screen = false) {
 		listen,
 		stop: () => server.stop(),
 		send: (it: object) => server.send(it),
+		/** Whether the pane says that it has unsaved text, of one file or of any. */
+		check: (name?: string) => server.check(name && path(name)),
+		/** The last that the pane told about its unsaved text. */
+		drafts: () => messages.findLast((it) => it.t === "drafts")?.files,
 		exited: () => exited,
 		/** Neovim moves the file away for a moment while it saves. */
 		get: (name?: string) => {
@@ -83,7 +80,7 @@ async function setup(files: Record<string, string>, screen = false) {
 		put: (text: string, name?: string) => writeFileSync(path(name), text),
 		edit: (oldText: string, newText: string, name = "a.txt") => edit.execute("1", { path: name, edits: [{ oldText, newText }] }, undefined, undefined, ctx),
 		write: (content: string, name = "a.txt") => write.execute("1", { path: name, content }, undefined, undefined, ctx),
-		keys: (keys: string) => run(nvim, ["--server", address, "--remote-send", keys]),
+		keys,
 		buffer: () => lua("return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\\n')"),
 		/** Neovim waits for an answer to a question. */
 		asks: async () => (await lua("return vim.api.nvim_get_mode().mode")) === "r?",
@@ -368,6 +365,8 @@ const START = "start\nkeep\nfinish\n";
 /** A pane that reviews a.txt, with c.txt opened in it and changed by the user before its first review. */
 async function drafted(keys: string, { open = "edit", text = START as string | null, screen = false } = {}) {
 	const t = await setup({ "a.txt": lines(1, 5), ...(text !== null && { "c.txt": text }) }, screen);
+	// Neovim compares times. This one differs from that of any later edit.
+	if (text !== null) utimesSync(t.path("c.txt"), 1e9, 1e9);
 	await t.edit("line 3\n", "three\n");
 	await t.open();
 	await t.keys(`:${open} ${t.path("c.txt")}<CR>`);
@@ -380,7 +379,7 @@ async function drafted(keys: string, { open = "edit", text = START as string | n
 			await t.keys(":buffer a.txt<CR>");
 			await until("hidden", async () => (await t.name()) === "a.txt");
 		},
-		review: () => t.send({ t: "open", path: t.path("c.txt") }),
+		show: () => t.send({ t: "open", path: t.path("c.txt") }),
 	};
 }
 
@@ -389,7 +388,7 @@ test("a draft from before the first review of its file: the agent's edit elsewhe
 		const t = await drafted("ggA unsaved draft<Esc>");
 		if (hidden) await t.hide();
 		await t.edit("finish", "FINISH", "c.txt");
-		t.review();
+		t.show();
 		await until("drawn", async () => (await t.name()) === "c.txt" && (await t.drawn()));
 		assert.equal(await t.buffer(), "start unsaved draft\nkeep\nFINISH");
 		assert.equal(await t.modified(), true);
@@ -408,7 +407,7 @@ test("a draft from before the first review of its file: it stays where the agent
 		const t = await drafted("GA mine<Esc>");
 		if (hidden) await t.hide();
 		await t.edit("finish", "FINISH", "c.txt");
-		t.review();
+		t.show();
 		await until("warned", async () => /keeps your text/.test(await t.said()));
 		await until("drawn", async () => (await t.name()) === "c.txt" && (await t.drawn()));
 		assert.equal(await t.buffer(), "start\nkeep\nfinish mine");
@@ -421,19 +420,16 @@ test("Neovim does not ask about a changed file when the review opens it; keeping
 	for (const before of [false, true]) {
 		const t = await drafted("ggA unsaved draft<Esc>", { screen: true });
 		await t.hide();
-		// Neovim compares times.
-		await new Promise((done) => setTimeout(done, 1100));
 		await t.edit("finish", "FINISH", "c.txt");
 		if (before) {
 			await t.keys(":buffer c.txt<CR>");
 			await until("asked", t.asks);
 			await t.keys("O");
 			await until("answered", async () => !(await t.asks()));
-			t.review();
+			t.show();
 		} else {
+			// A question would be in the way of all that follows.
 			await t.keys("]r");
-			await new Promise((done) => setTimeout(done, 200));
-			assert.equal(await t.asks(), false);
 		}
 		await until("drawn", async () => (await t.name()) === "c.txt" && (await t.drawn()) === "+3, -3 finish");
 		assert.equal(await t.buffer(), "start unsaved draft\nkeep\nFINISH");
@@ -464,10 +460,10 @@ test("a draft from before the first review of its file survives a reconnect", as
 	const t = await drafted("ggA unsaved draft<Esc>");
 	await t.hide();
 	t.stop();
-	await t.edit("finish", "FINISH", "c.txt").catch(() => {});
+	await t.edit("finish", "FINISH", "c.txt");
 	await t.listen();
 	await until("connected again", async () => {
-		t.review();
+		t.show();
 		return (await t.name()) === "c.txt" && (await t.drawn()) === "+3, -3 finish";
 	});
 	assert.equal(await t.buffer(), "start unsaved draft\nkeep\nFINISH");
@@ -479,7 +475,7 @@ test("a draft for a file that did not exist is kept when the agent creates it", 
 	const t = await drafted("imine<Esc>", { text: null });
 	await t.hide();
 	await t.write("theirs\n", "c.txt");
-	t.review();
+	t.show();
 	await until("warned", async () => /keeps your text/.test(await t.said()));
 	assert.equal(await t.buffer(), "mine");
 	assert.equal(await t.modified(), true);
@@ -503,7 +499,7 @@ test("only what is really in the file counts as the baseline of a draft", async 
 		const mine = await t.buffer();
 		await t.hide();
 		await t.edit("finish", "FINISH", "c.txt");
-		t.review();
+		t.show();
 		await until(`${what}: drawn`, async () => (await t.name()) === "c.txt" && /\+3/.test(await t.drawn()));
 		assert.equal(await t.buffer(), mine.replace("finish", "FINISH"), what);
 		assert.equal(await t.modified(), true, what);
@@ -535,7 +531,7 @@ test("a draft whose baseline is unknown is left alone, with a way out", async ()
 		assert.equal(t.get("c.txt"), "start\nkeep\nFINISH\n");
 	};
 	const explained = async (times: number) => (await t.said()).match(/Nothing was changed[^|]*:w [^|]*:e!/g)?.length === times;
-	t.review();
+	t.show();
 	await until("explained", () => explained(1));
 	assert.equal(await t.name(), "c.txt");
 	await untouched();
@@ -551,7 +547,7 @@ test("a draft whose baseline is unknown is left alone, with a way out", async ()
 	await t.keys(":silent write %:p:h/copy.txt<CR>:e!<CR>");
 	await until("loaded", async () => !(await t.modified()));
 	assert.equal(t.get("copy.txt"), "start draft\nkeep\nfinish\n");
-	t.review();
+	t.show();
 	await until("reviewed", async () => (await t.drawn()) === "+3, -3 finish");
 	assert.equal(await t.modified(), false);
 });
@@ -561,7 +557,7 @@ test("a clean buffer from before the first review of its file just shows the age
 	await t.keys(":set nomodified<CR>");
 	await t.hide();
 	await t.edit("finish", "FINISH", "c.txt");
-	t.review();
+	t.show();
 	await until("drawn", async () => (await t.name()) === "c.txt" && (await t.drawn()) === "+3, -3 finish");
 	assert.equal(await t.buffer(), "start\nkeep\nFINISH");
 	assert.equal(await t.modified(), false);
@@ -579,6 +575,111 @@ test("quits when asked, but not with unsaved changes", async () => {
 	await t.keys("u");
 	t.send({ t: "close" });
 	await until("quit", t.exited);
+});
+
+test("says which files have unsaved text: hidden, through a link, new, or only marked as unmodified", async () => {
+	const t = await drafted("ggA draft<Esc>");
+	assert.equal(await t.check("c.txt"), true);
+	assert.equal(await t.check("a.txt"), false);
+	await t.hide();
+	assert.equal(await t.check("c.txt"), true);
+	assert.equal(await t.check(), true);
+	await t.keys(":buffer c.txt<CR>:silent write<CR>");
+	await until("saved", () => t.get("c.txt").includes("draft"));
+	await until("clean", async () => !(await t.check()));
+	assert.equal(await t.check("c.txt"), false);
+
+	symlinkSync(t.path("c.txt"), t.path("link.txt"));
+	await t.keys(`:bwipeout<CR>:edit ${t.path("link.txt")}<CR>ggA!<Esc>`);
+	await until("through a link", async () => (await t.name()) === "link.txt" && (await t.modified()));
+	assert.equal(await t.check("c.txt"), true);
+	await t.keys("u");
+	await until("undone", async () => !(await t.check()));
+
+	await t.write("new\n", "d.txt");
+	t.send({ t: "open", path: t.path("d.txt") });
+	await until("the new file", async () => (await t.name()) === "d.txt" && (await t.drawn()) === "+1");
+	assert.equal(await t.check("d.txt"), false);
+	await t.keys("Gomine<Esc>:set nomodified<CR>");
+	await until("typed", async () => (await t.buffer()) === "new\nmine" && !(await t.modified()));
+	assert.equal(await t.check("d.txt"), true, "it is not in the file, whatever the flag says");
+});
+
+test("goes to unsaved text when nothing is pending", async () => {
+	const t = await drafted("ggA draft<Esc>");
+	await t.hide();
+	await until("drawn", t.drawn);
+	await t.keys(" rA");
+	await until("nothing pending", () => t.review.pending().length === 0);
+	t.send({ t: "open", draft: true });
+	await until("shown", async () => (await t.name()) === "c.txt");
+	assert.equal(await t.buffer(), "start draft\nkeep\nfinish");
+	assert.equal(await t.modified(), true);
+	assert.equal(t.get("c.txt"), START);
+});
+
+test("a change that is undone by hand but not saved: says so, and saving or undoing settles it", async () => {
+	const t = await setup({ "a.txt": START, "b.txt": lines(1, 5) });
+	await t.edit("finish", "FINISH");
+	await t.edit("line 2\n", "two\n", "b.txt");
+	await t.open();
+	const told = async (times: number) => (await t.said()).match(/Reverted in buffer; save to resolve on disk/g)?.length === times;
+	const reverted = () => t.drafts()?.[0]?.reverted === true;
+	const files = () => t.review.pending().map((it) => it.path);
+	await t.keys("3Gccfinish<Esc>");
+	await until("told", () => told(1));
+	await until("pi knows", reverted);
+	assert.deepEqual(t.drafts(), [{ path: t.path("a.txt"), reverted: true }]);
+	assert.equal(await t.drawn(), "");
+	for (const [i, keys] of [" ra", " rR"].entries()) {
+		await t.keys(keys);
+		await until("told instead of acting", () => told(2 + i));
+	}
+	assert.doesNotMatch(await t.said(), /No pending change/);
+	assert.equal(t.get(), "start\nkeep\nFINISH\n", "nothing is saved");
+	assert.deepEqual(files(), [t.path("a.txt"), t.path("b.txt")], "or approved");
+
+	await t.keys("u");
+	await until("the change is back", async () => (await t.drawn()) === "+3, -3 finish");
+	await until("pi knows that too", () => !reverted());
+
+	// Hidden, and back by way of the other file.
+	await t.keys("<C-r>");
+	await until("reverted again", reverted);
+	await t.keys("]r");
+	await until("the other file", async () => (await t.name()) === "b.txt" && (await t.drawn()) === "+2, -2 line 2");
+	assert.equal(reverted(), true, "also while it is hidden");
+	const before = (await t.said()).length;
+	await t.keys("]r");
+	await until("said on arrival", async () => (await t.name()) === "a.txt" && /Reverted in buffer/.test((await t.said()).slice(before)));
+	await t.keys(":write<CR>");
+	await until("resolved", () => files().join() === t.path("b.txt"));
+	await until("nothing unsaved", () => !t.drafts()?.length);
+	assert.equal(t.get(), START);
+	assert.equal(await t.modified(), false);
+});
+
+test("what pi is told about a reverted change stays right: another edit while hidden, a reconnect, and dropping the text", async () => {
+	const t = await setup({ "a.txt": START, "b.txt": lines(1, 5) });
+	await t.edit("finish", "FINISH");
+	await t.edit("line 2\n", "two\n", "b.txt");
+	await t.open();
+	const reverted = () => t.drafts()?.[0]?.reverted === true;
+	await t.keys("3Gccfinish<Esc>");
+	await until("reverted", reverted);
+	await t.keys("]r");
+	await until("hidden", async () => (await t.name()) === "b.txt");
+
+	t.messages.length = 0;
+	t.stop();
+	await t.listen();
+	await until("told again", reverted);
+
+	await t.edit("start", "START");
+	await until("not all of it is reverted any more", () => t.drafts()?.length === 1 && !reverted());
+	await t.keys(`:bwipeout! ${t.path("a.txt")}<CR>`);
+	await until("dropped", () => !t.drafts()?.length);
+	assert.equal(t.get(), "START\nkeep\nFINISH\n");
 });
 
 test("merge: both sides, and mine where they overlap", async () => {

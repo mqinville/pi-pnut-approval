@@ -22,7 +22,12 @@ pi (TypeScript, `src/`) owns the review. Neovim (Lua, `nvim/review.lua`) shows i
 
 An edit by the agent is added to `changes`. When the file on disk differs from `last`, someone other than the agent's
 tools edited it. That edit goes into `base` as well, so it is not reviewed and survives a reject. If it overlaps a
-pending change it goes into that change's `mine`.
+pending change it goes into that change's `mine`. If there is text of yours in `mine` already that the agent has since
+overwritten, the new edit replaces only the parts of it that it overlaps.
+
+A change is dropped when the file has the baseline again, for example because you undid it by hand. If the *agent* puts
+the baseline back over text of yours, the change stays, with the same lines in `base` and `last`: accepting it keeps the
+baseline, rejecting it restores `mine`. Both ranges can even be empty, when the agent removes a line that you had edited.
 
 The changes are carried along with each edit. Comparing `base` with the file again could pair the lines differently and
 show a line of yours as the agent's.
@@ -54,7 +59,12 @@ pi → Neovim.
 | reply to `view` | `{token, changes, created, disk?, missing?, error?}`. `disk` is the file's text, sent when the hash differs. |
 | reply to `act` | `{ok, disk?, missing?, kept?, stale?, error?}`. `kept`: text of yours overlapped the rejected change and was kept. |
 
-A change is `{start, count, old, mine}`: `count` lines from `start` (0-based) replaced the lines `old`.
+A change is `{start, count, old, mine, keeps?}`: `count` lines from `start` (0-based), which a reject replaces with the
+text `old`. That is the baseline, or your text if `mine` is true. `keeps` is true if your text is what the file has there
+already: a reject then changes nothing, so the pane draws no removed lines. The label of a change with `mine` says which
+of the two it is. For a new file without edits of yours `old` is empty, and a reject deletes the file.
+
+`old` is always what a reject leaves, not what the agent replaced. Where the two differ, the baseline is not shown.
 
 ## Stale views
 

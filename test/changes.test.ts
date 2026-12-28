@@ -103,6 +103,94 @@ test("undoing a change by hand resolves it", () => {
 	assert.equal(changes(rec).length, 0);
 });
 
+test("the agent restoring the baseline does not drop the user's version", () => {
+	let rec = agent(text("original", 2, 3, 4), text("agent", 2, 3, 4));
+	rec = record(rec, text("user", 2, 3, 4), text("original", 2, 3, 4));
+	assert.equal(changes(rec).length, 1);
+	assert.deepEqual(reject(rec).last, text("user", 2, 3, 4));
+	assert.deepEqual(accept(rec).last, text("original", 2, 3, 4));
+	assert.deepEqual(accept(rec).changes, []);
+	// Edits elsewhere, right next to it and through it carry the version along.
+	const elsewhere = fold(rec, text("original", 2, 3, "mine"));
+	assert.deepEqual(reject(elsewhere).last, text("user", 2, 3, "mine"));
+	const beside = record(rec, rec.last, text("original", "two", 3, 4));
+	assert.equal(changes(beside).length, 1);
+	assert.deepEqual(reject(beside).last, text("user", 2, 3, 4));
+	const back = record(beside, beside.last, text("original", 2, 3, 4));
+	assert.deepEqual(reject(back).last, text("user", 2, 3, 4));
+	const again = record(record(back, back.last, text("agent", 2, 3, 4)), text("agent", 2, 3, 4), text("original", 2, 3, 4));
+	assert.deepEqual(reject(again).last, text("user", 2, 3, 4));
+	// The user restoring the baseline is a decision, also when an older version of theirs was protected.
+	const other = record(rec, rec.last, text("other", 2, 3, 4));
+	assert.deepEqual(changes(fold(other, text("original", 2, 3, 4))), []);
+});
+
+test("the agent removing what the user made of an added line keeps it recoverable", () => {
+	let rec = agent(text(1, 2), text(1, "agent", 2));
+	rec = record(rec, text(1, "user", 2), text(1, 2));
+	assert.equal(changes(rec).length, 1, "an empty range on both sides");
+	assert.deepEqual(reject(rec).last, text(1, "user", 2));
+	assert.deepEqual(accept(rec).last, text(1, 2));
+	rec = fold(rec, text("one", "two"));
+	assert.deepEqual(accept(rec).last, text("one", "two"));
+	// The other way round: the user removed a line that the agent then puts back.
+	rec = record(agent(text(1, "original", 2), text(1, "agent", 2)), text(1, 2), text(1, "original", 2));
+	assert.deepEqual(reject(rec).last, text(1, 2));
+	assert.deepEqual(accept(rec).last, text(1, "original", 2));
+});
+
+test("a later edit of the user elsewhere in the change does not drop their protected text", () => {
+	// One change of five lines, in which the user has edited the first one, and the agent took that back.
+	for (const first of ["b1", "o1"]) {
+		let rec = agent(text("o1", "o2", "o3", "o4", "o5"), text("a1", "a2", "a3", "a4", "a5"));
+		rec = record(rec, text("user", "a2", "a3", "a4", "a5"), text(first, "a2", "a3", "a4", "a5"));
+		rec = fold(rec, text(first, "a2", "a3", "mine", "a5"));
+		assert.deepEqual(reject(rec).last, text("user", "a2", "a3", "mine", "a5"));
+		assert.deepEqual(accept(rec).last, text(first, "a2", "a3", "mine", "a5"));
+		// On the protected line itself, the last word counts.
+		assert.deepEqual(reject(fold(rec, text("newer", "a2", "a3", "mine", "a5"))).last, text("newer", "a2", "a3", "mine", "a5"));
+		assert.deepEqual(changes(fold(rec, text("o1", "o2", "o3", "o4", "o5"))).length, first === "o1" ? 1 : 0);
+	}
+	let rec = agent(null, text("a1", "a2", "a3"));
+	rec = record(rec, text("user", "a2", "a3"), text("b1", "a2", "a3"));
+	rec = fold(rec, text("b1", "a2", "mine"));
+	assert.deepEqual(reject(rec).last, text("user", "a2", "mine"), "a created file too");
+});
+
+test("random histories: rejecting everything gives what it gave before an agent edit, and the user's last edit", () => {
+	const { next, lines, edit } = random(11);
+	const undoAll = (rec: Rec) => {
+		for (let i = rec.changes.length - 1; i >= 0; i--) rec = reject(rec, i);
+		return rec.last;
+	};
+	for (let i = 0; i < 10000; i++) {
+		const start = lines(8);
+		let rec = agent(start, edit(start));
+		for (let step = 0; step < 8; step++) {
+			const before = undoAll(rec);
+			if (next() < 0.4) {
+				const at = Math.floor(next() * (rec.last.length + 1));
+				const to = at + Math.floor(next() * 3);
+				const line = `user${i}-${step}\n`;
+				/** Text of the user that only rejecting brings back, in changes that this edit is clear of. */
+				const safe = rec.changes.filter((it) => it.d < at || it.c > to).flatMap((it) => it.mine ?? []);
+				rec = fold(rec, [...rec.last.slice(0, at), line, ...rec.last.slice(to)]);
+				const after = undoAll(rec);
+				assert.ok(after.includes(line), "the last word of the user stays");
+				for (const it of safe) if (it.startsWith("user")) assert.ok(after.includes(it), `${it} lost`);
+			} else {
+				// Going back to an earlier text is what makes a change look like nothing.
+				rec = record(rec, rec.last, next() < 0.3 ? rec.base : next() < 0.3 ? start : edit(rec.last));
+				assert.deepEqual(undoAll(rec), before);
+			}
+			for (const it of rec.changes) {
+				const [old, now] = [rec.base.slice(it.a, it.b), rec.last.slice(it.c, it.d)].map((x) => x.join(""));
+				assert.ok(old !== now || (it.mine && it.mine.join("") !== now), "no change without a difference");
+			}
+		}
+	}
+});
+
 test("a created file is one change; rejecting deletes it unless the user edited it", () => {
 	let rec = agent(null, text("a", "b"));
 	assert.equal(changes(rec).length, 1);

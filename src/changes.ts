@@ -39,7 +39,8 @@ export const fold = (rec: Rec, next: string[]): Rec => compose(rec, next, false)
 function compose(rec: Rec, next: string[], agent: boolean): Rec {
 	if (same(rec.last, next)) return rec;
 	if (rec.created) {
-		const mine = agent ? rec.changes[0].mine : next;
+		const old = rec.changes[0].mine;
+		const mine = agent ? old : old ? carry(old, rec.last, next) : next;
 		return { ...rec, last: next, changes: [{ a: 0, b: 0, c: 0, d: next.length, ...(mine && { mine }) }] };
 	}
 	const { base, last } = rec;
@@ -82,8 +83,8 @@ function compose(rec: Rec, next: string[], agent: boolean): Rec {
 		const text = next.slice(c, d);
 		if (!agent && group.changes.length === 0) add(text);
 		else {
-			let mine = !agent && group.edits.length ? text : undefined;
-			if (!mine && group.changes.some((it) => it.mine)) mine = rejected(base, a, b, group.changes);
+			let mine = group.changes.some((it) => it.mine) ? rejected(base, a, b, group.changes) : undefined;
+			if (!agent && group.edits.length) mine = mine ? carry(mine, last.slice(group.from, group.to), text) : text;
 			changes.push({ a: start, b: start + b - a, c, d, ...(mine && { mine }) });
 			add(base.slice(a, b));
 		}
@@ -93,7 +94,16 @@ function compose(rec: Rec, next: string[], agent: boolean): Rec {
 	return tidy({ created: false, base: whole(pieces), last: next, changes });
 }
 
-/** Join changes that touch, split those with unchanged lines inside, and drop those that change nothing. */
+/**
+ * The user edited last → next inside a change that already protects `mine`. Only where that edit overlaps what the agent
+ * did to `mine` does it replace the protected text; elsewhere it is added to it.
+ */
+function carry(mine: string[], last: string[], next: string[]): string[] {
+	const rec = compose({ created: false, base: mine, last, changes: diff(mine, last) }, next, false);
+	return rejected(rec.base, 0, rec.base.length, rec.changes);
+}
+
+/** Join changes that touch, split those with unchanged lines inside, and drop those with nothing to decide. */
 function tidy(rec: Rec): Rec {
 	const joined: Change[] = [];
 	for (const it of rec.changes) {
@@ -107,7 +117,8 @@ function tidy(rec: Rec): Rec {
 	}
 	const changes = joined.flatMap((it) => {
 		const [old, text] = [rec.base.slice(it.a, it.b), rec.last.slice(it.c, it.d)];
-		if (it.mine) return same(old, text) ? [] : [it];
+		// The agent can put the baseline back over text of the user. Only rejecting brings that text back, so it stays a change.
+		if (it.mine) return same(old, text) && same(it.mine, text) ? [] : [it];
 		return diff(old, text).map(({ a, b, c, d }) => ({ a: a + it.a, b: b + it.a, c: c + it.c, d: d + it.c }));
 	});
 	return { ...rec, changes };
@@ -133,11 +144,18 @@ function whole(pieces: string[][]): string[] {
 	return lines.map((line, i) => (i < lines.length - 1 && !line.endsWith("\n") ? line + end : line));
 }
 
+/** The lines that rejecting a change leaves in its place. */
+export function restored({ base, last }: Rec, { a, b, c, d, mine }: Change): string[] {
+	const text = mine ?? base.slice(a, b);
+	if (d === last.length || !text.length || text.at(-1)!.endsWith("\n")) return text;
+	return whole([last.slice(0, c), text, last.slice(d)]).slice(c, c + text.length);
+}
+
 /** Settle change `index`. Without a result the file has to be deleted. */
 export function settle(rec: Rec, index: number, action: "accept" | "reject"): Rec | undefined {
 	const { a, b, c, d, mine } = rec.changes[index];
 	if (action === "reject" && rec.created && !mine) return undefined;
-	const text = action === "accept" ? rec.last.slice(c, d) : (mine ?? rec.base.slice(a, b));
+	const text = action === "accept" ? rec.last.slice(c, d) : restored(rec, rec.changes[index]);
 	const [inBase, inLast] = [text.length - (b - a), text.length - (d - c)];
 	return {
 		created: false,

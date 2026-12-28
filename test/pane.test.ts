@@ -90,6 +90,13 @@ async function setup(files: Record<string, string>) {
 				end
 				table.sort(out)
 				return table.concat(out, ', ')`),
+		/** What is said beside each change. */
+		labels: () =>
+			lua(`local out = {}
+				for _, m in ipairs(vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_get_namespaces().pnut_review, 0, -1, { details = true })) do
+					if m[4].virt_text then out[#out + 1] = vim.trim(m[4].virt_text[1][1]) end
+				end
+				return table.concat(out, '|')`),
 		open: async (name = "a.txt") => {
 			server.send({ t: "open" });
 			await until("the file is shown", async () => (await t.name()) === name && (await t.drawn()));
@@ -217,10 +224,71 @@ test("unsaved text where the agent edits: the buffer keeps it, with a warning", 
 	await until("warned", async () => /keeps your text/.test(await t.said()));
 	assert.match(await t.buffer(), /line 6\nmine\nline 8/);
 	assert.match(t.get(), /line 6\nseven\nline 8/);
-	await until("shown as a change with my edits", async () => (await t.drawn()) === "+3, +7, -3 line 3, -7 line 7");
+	await until("shown as a change with my edits", async () => (await t.drawn()) === "+3, +7, -3 line 3");
+	assert.equal(await t.labels(), "1/2|2/2 with your edits, reject keeps this text");
 	await t.keys("7G rr");
 	await until("kept", async () => /your text was kept/.test(await t.said()));
 	assert.equal(t.get(), lines(1, 9).replace("line 3\n", "three\n").replace("line 7\n", "mine\n"));
+});
+
+test("the text that a reject restores is drawn before it is done", async () => {
+	const t = await setup({ "a.txt": "base\nb\n" });
+	await t.write("agent1\nb\n");
+	t.put("mine\nand more\nb\n");
+	await t.write("agent2\nb\n");
+	await t.open();
+	assert.equal(await t.drawn(), "+1, -1 and more, -1 mine");
+	assert.equal(await t.labels(), "1/1 with your edits, reject restores your text");
+	assert.equal(await t.lua("return vim.fn.winsaveview().topfill"), 2, "in view above the first line");
+	await t.keys(" rr");
+	await until("restored", () => t.get() === "mine\nand more\nb\n");
+	await until("in the buffer", async () => `${await t.buffer()}\n` === t.get());
+
+	// The agent puts the baseline back, and then takes the line out: nothing to highlight, but still something to restore.
+	await t.write("agent\nb\n");
+	t.put("user\nb\n");
+	await t.write("b\n");
+	t.send({ t: "open" });
+	await until("drawn", async () => (await t.drawn()) === "-1 user");
+	await t.keys(" ra");
+	await until("accepted", () => t.review.pending().length === 0);
+	assert.equal(t.get(), "b\n");
+});
+
+test("a reject that leaves the text alone draws nothing as removed", async () => {
+	const t = await setup({ "a.txt": "base\nb\n" });
+	await t.write("agent\nb\n");
+	t.put("mine\nb\n");
+	await t.open();
+	assert.equal(await t.drawn(), "+1");
+	assert.equal(await t.labels(), "1/1 with your edits, reject keeps this text");
+	assert.equal(await t.lua("return vim.fn.winsaveview().topfill"), 0);
+	await t.keys(" rr");
+	await until("settled", () => t.review.pending().length === 0);
+	assert.equal(t.get(), "mine\nb\n");
+});
+
+test("a new file with edits of the user shows what a reject leaves of it", async () => {
+	const t = await setup({});
+	await t.write("agent\n");
+	t.put("mine\n");
+	await t.open();
+	assert.equal(await t.drawn(), "+1");
+	assert.equal(await t.labels(), "1/1 new file with your edits, reject keeps this text");
+	await t.write("agent2\n");
+	await until("your version is drawn", async () => (await t.drawn()) === "+1, -1 mine");
+	assert.equal(await t.labels(), "1/1 new file with your edits, reject restores your text");
+	await t.keys(" rr");
+	await until("restored", () => t.get() === "mine\n");
+
+	await t.write("agent\n", "b.txt");
+	t.put("", "b.txt");
+	await t.write("agent2\n", "b.txt");
+	await t.open("b.txt");
+	assert.equal(await t.drawn(), "+1");
+	assert.equal(await t.labels(), "1/1 new file with your edits, reject restores your version, which has nothing here");
+	await t.keys(" rr");
+	await until("emptied, not deleted", () => t.get("b.txt") === "");
 });
 
 test("a file that changed since it was shown is refreshed, not acted on", async () => {

@@ -40,7 +40,8 @@ end
 
 --- Differences as half-open ranges: lines [a, b) of x became [c, d) of y.
 local function hunks(x, y)
-  local join = function(lines) return table.concat(lines, "\n") .. "\n" end
+  -- No lines is not the same as one empty line.
+  local join = function(lines) return #lines == 0 and "" or table.concat(lines, "\n") .. "\n" end
   local out = {}
   for _, h in ipairs(vim.text.diff(join(x), join(y), { result_type = "indices" })) do
     local a, n, c, m = unpack(h)
@@ -153,12 +154,14 @@ local function request(message, done)
   pipe:write(vim.json.encode(message) .. "\n")
 end
 
-local function unsaved()
-  for _, buf in ipairs(api.nvim_list_bufs()) do
-    if api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified and vim.bo[buf].buftype == "" then return true end
-  end
-  return false
+--- Whether a buffer has text that is not in its file, whatever its flag says.
+local function is_draft(buf)
+  if not api.nvim_buf_is_loaded(buf) or vim.bo[buf].buftype ~= "" then return false end
+  local st = M.bufs[buf]
+  return vim.bo[buf].modified or (st ~= nil and serialize(buf) ~= st.disk)
 end
+
+local function unsaved() return vim.iter(api.nvim_list_bufs()):any(is_draft) end
 
 --- The path of a file without links, also if the file itself does not exist.
 local function real(name)
@@ -166,13 +169,11 @@ local function real(name)
   return uv.fs_realpath(name) or (dir and vim.fs.joinpath(dir, vim.fs.basename(name))) or name
 end
 
---- Whether a buffer has text of a file that is not in the file, whatever its flag says.
+--- Whether a buffer has unsaved text of a file.
 local function drafted(path)
   for _, buf in ipairs(api.nvim_list_bufs()) do
     local st, name = M.bufs[buf], api.nvim_buf_get_name(buf)
-    if api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" and name ~= "" and (st and st.path == path or name == path or real(name) == path) then
-      if vim.bo[buf].modified or (st and serialize(buf) ~= st.disk) then return true end
-    end
+    if name ~= "" and (st and st.path == path or name == path or real(name) == path) and is_draft(buf) then return true end
   end
   return false
 end
@@ -203,7 +204,7 @@ local function open_draft()
   local bufs = api.nvim_list_bufs()
   table.insert(bufs, 1, api.nvim_get_current_buf())
   for _, buf in ipairs(bufs) do
-    if api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified and vim.bo[buf].buftype == "" then
+    if is_draft(buf) then
       if buf ~= api.nvim_get_current_buf() then vim.cmd("buffer " .. buf) end
       return notify("Nothing is pending, but this text is not saved.")
     end
@@ -298,6 +299,12 @@ local function outcome(change, created)
   return " with your edits, Undo restores your text"
 end
 
+--- The same in a few words, for the hint. The label beside the change can be cut off, and this must be seen before it is done.
+local function brief(change, created)
+  if not change.mine then return created and "deletes file" or nil end
+  return change.keeps and "leaves text" or "restores yours"
+end
+
 -- The keys of the review in the order of the help, and by the name used here: how they are typed.
 local keys, typed = {}, {}
 
@@ -306,11 +313,13 @@ local function nothing_left() notify(("Nothing left to review. %s goes back to t
 --- Where a buffer is in the review: its file, the changes in the files before it, and the changes in all files.
 local function progress(buf)
   local st, file, before, total = M.bufs[buf], nil, 0, 0
+  -- Unsaved changes may have undone some of what pi counts.
+  local undone = {}
+  for _, it in pairs(M.bufs) do undone[it.path] = it.undone end
   for i, it in ipairs(M.files) do
     local same = it.path == st.path
     if same then file, before = i, total end
-    -- What is drawn, once it is: unsaved changes may have undone a change.
-    total = total + (same and st.token and #st.changes or it.changes)
+    total = total + (same and st.token and #st.changes or math.max(0, it.changes - (undone[it.path] or 0)))
   end
   return file, before, total
 end
@@ -332,6 +341,14 @@ local function hint(buf, index, width)
     local files = file and ("file %d/%d"):format(file, #M.files) or ("%d file%s"):format(#M.files, #M.files == 1 and "" or "s")
     local main = here and { place, files, typed.keep .. " keep", typed.undo .. " undo", help } or { place, files, typed.next .. " next", help }
     options = { main, { place, files, help }, { place, help }, { count, help }, { count, typed.help }, { typed.help } }
+    local change = here and M.bufs[buf].changes[index]
+    local does = change and brief(change, M.bufs[buf].created)
+    if does then
+      -- Where Undo does something else than going back, that matters more than the rest.
+      main[4] = main[4] .. " " .. does
+      local undo = "Undo " .. does
+      options = { main, { place, main[3], main[4], help }, { place, main[4], help }, { count, undo, help }, { count, undo }, { undo } }
+    end
   end
   for _, parts in ipairs(options) do
     local text = " " .. table.concat(parts, " · ")
@@ -462,8 +479,8 @@ end
 
 function M.help()
   local rows = vim.list_extend({}, keys)
-  rows[#rows + 1] = { "Undo", "puts back what was there before the agent, and deletes a new file. Where you had edited the agent's change, it leaves or restores your text: the label beside the change says which." }
-  rows[#rows + 1] = { "u", "Neovim's undo, for your own typing. After an Undo here it brings the agent's text back." }
+  rows[#rows + 1] = { "Undo", "puts back what was there before the agent, and deletes a new file. Where you had edited the agent's change, it leaves or restores your text: the line at the top says which." }
+  rows[#rows + 1] = { "u", "Neovim's undo, for your own typing. After an Undo in a file that is still there, it brings the agent's text back." }
   local indent = 0
   for _, row in ipairs(rows) do indent = math.max(indent, vim.fn.strdisplaywidth(row[1]) + 2) end
   -- No line break inside a key.
@@ -544,9 +561,20 @@ local function sync(buf, disk, undoable)
   notify(("Neovim does not read %s as it is on disk, so it can't be reviewed here."):format(st.path), "ERROR")
 end
 
+-- The mappings of the review, for the files it shows.
+local mappings = {}
+
+--- In a reviewed file the keys do what the hint says, whatever the config maps them to later or for its language server.
+local function bind(buf)
+  if not M.bufs[buf] or not api.nvim_buf_is_valid(buf) then return end
+  for _, it in ipairs(mappings) do vim.keymap.set("n", it.lhs, it.run, { buffer = buf, desc = it.desc }) end
+end
+
 local function forget(buf)
+  if not M.bufs[buf] then return end
   M.bufs[buf] = nil
   if api.nvim_buf_is_valid(buf) then
+    for _, it in ipairs(mappings) do pcall(vim.keymap.del, "n", it.lhs, { buffer = buf }) end
     api.nvim_buf_clear_namespace(buf, ns, 0, -1)
     api.nvim_clear_autocmds({ group = group, buffer = buf })
   end
@@ -588,7 +616,8 @@ function M.refresh(buf, done)
     if api.nvim_buf_get_changedtick(buf) ~= tick then return M.refresh(buf) end
     st.token, st.changes, st.created, st.tick, st.text = reply.token, reply.changes, reply.created, tick, text
     local before = st.reverted
-    st.reverted = text ~= st.disk and #reply.changes == 0 and (reply.onDisk or 0) > 0
+    st.undone = (reply.onDisk or #reply.changes) - #reply.changes
+    st.reverted = text ~= st.disk and #reply.changes == 0 and st.undone > 0
     draw(buf)
     report()
     local callback = st.done
@@ -649,6 +678,14 @@ local function watch(buf, path)
     vim.schedule(function() M.refresh(buf) end)
   end)
   on({ "BufDelete", "BufWipeout" }, function() forget(buf) end)
+  -- Another file from now on, by :saveas for example. Its text must not go to the old one.
+  on("BufFilePost", function()
+    if real(api.nvim_buf_get_name(buf)) == path then return end
+    forget(buf)
+    M.update_hints()
+  end)
+  on("LspAttach", vim.schedule_wrap(function() bind(buf) end))
+  bind(buf)
   return true
 end
 
@@ -838,9 +875,11 @@ for _, buf in ipairs(api.nvim_list_bufs()) do remember(buf) end
 --- Map a key and add it to the help, as it is really typed: with the user's leader. `name` is for the texts above.
 --- In the help, a key closes that first. One that settles something does no more than that: the help was in front of it.
 local function map(name, lhs, desc, callback, settles)
-  vim.keymap.set("n", lhs, function()
+  local run = function()
     if not (close_help() and settles) then callback() end
-  end, { desc = desc })
+  end
+  vim.keymap.set("n", lhs, run, { desc = desc })
+  mappings[#mappings + 1] = { lhs = lhs, run = run, desc = desc }
   local key = vim.fn.keytrans(vim.fn.maparg(lhs, "n", false, true).lhsraw)
   key = key:gsub("^<Space>", "Space "):gsub("<lt>", "<"):gsub("<Bar>", "|"):gsub("<Bslash>", "\\")
   typed[name] = key

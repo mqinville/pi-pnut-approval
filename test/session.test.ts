@@ -1000,6 +1000,7 @@ test("the box says which file is reverted in the pane but not on disk", async ()
 	assert.doesNotMatch(row("a.txt"), /reverted/);
 	t.pane.send({ t: "drafts", files: [{ path: t.file, reverted: true }] });
 	await until("told", () => /reverted in buffer, not saved/.test(row("a.txt")));
+	assert.match(t.box(50).find((it) => it.includes("a.txt"))!, /1 change, unsaved /, "shorter where there is less room");
 	assert.match(row("a.txt"), /1 change/, "it is still pending");
 	assert.doesNotMatch(row("b.txt"), /reverted/);
 	assert.equal(t.status(), "review: 2 changes in 2 files");

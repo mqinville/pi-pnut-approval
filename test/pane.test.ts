@@ -843,6 +843,101 @@ test("says which files have unsaved text: hidden, through a link, new, or only m
 	assert.equal(await t.check("d.txt"), true, "it is not in the file, whatever the flag says");
 });
 
+test("what Undo does can be read on the screen, also beside long lines and in a narrow window", async () => {
+	const long = "x".repeat(150);
+	const seen = async (t: any, text: string) => {
+		for (const [columns, wrap] of [[100, false], [59, true], [34, false], [24, true]] as const) {
+			await t.size(columns, 14);
+			await t.lua(`vim.wo.wrap = ${wrap}`);
+			await until(`${text} at ${columns}`, async () => (await t.rows()).join("\n").includes(text));
+		}
+	};
+	const t = await setup({ "b.txt": "base\n", "c.txt": "base\n" });
+	await t.write(`${long}\n`);
+	await t.open();
+	await seen(t, "deletes file");
+	await t.keys(" ra");
+	await until("kept", () => t.review.pending().length === 0);
+
+	await t.write("agent\n", "b.txt");
+	t.put(`${long}\n`, "b.txt");
+	await t.open("b.txt");
+	await seen(t, "leaves text");
+	await t.write(`${long}2\n`, "b.txt");
+	await seen(t, "restores yours");
+	await t.keys(" ra");
+	await until("kept", () => t.review.pending().length === 0);
+
+	// Going back to what was there before the agent is what anyone expects, so nothing is said.
+	await t.write(`${long}\n`, "c.txt");
+	await t.open("c.txt");
+	await t.size(100, 14);
+	await until("plain", async () => (await t.bar()).includes("Space rr undo · Space r? help"));
+});
+
+test("in a reviewed file the keys are those of the review, also if the config maps them later", async () => {
+	const t = await setup({ "a.txt": lines(1, 5), "b.txt": lines(1, 5) });
+	await t.lua(`vim.keymap.set("n", " ra", function() _G.other = "global" end)
+		vim.api.nvim_create_autocmd("LspAttach", { callback = function(ev) vim.keymap.set("n", " rr", function() _G.other = "lsp" end, { buffer = ev.buf }) end })`);
+	await t.edit("line 3\n", "three\n");
+	await t.edit("line 1\n", "one\n");
+	await t.open();
+	await t.lua(`vim.api.nvim_exec_autocmds("LspAttach", { buffer = 0, data = { client_id = 1 } })`);
+	await t.keys(" ra");
+	await until("kept", () => t.review.pending()[0]?.changes === 1);
+	await t.keys(" rr");
+	await until("undone", () => t.review.pending().length === 0);
+	assert.equal(await t.lua("return _G.other or ''"), "");
+	// Other files keep the user's.
+	await t.keys(`:edit ${t.path("b.txt")}<CR>`);
+	await until("another file", async () => (await t.name()) === "b.txt");
+	await t.keys(" ra");
+	await until("the user's", async () => (await t.lua("return _G.other or ''")) === "global");
+});
+
+test("the total stays the same from file to file when one change is undone by hand", async () => {
+	const t = await setup({ "a.txt": START, "b.txt": lines(1, 5) });
+	await t.edit("start", "START");
+	await t.edit("finish", "FINISH");
+	await t.edit("line 2\n", "two\n", "b.txt");
+	await t.open();
+	await t.keys("3Gccfinish<Esc>gg");
+	await until("one less", async () => (await t.bar()).includes("Change 1/2 "));
+	await t.keys("]r");
+	await until("the other file", async () => (await t.name()) === "b.txt" && (await t.bar()).includes("Change 2/2 "));
+});
+
+test("after :saveas the buffer is another file: its draft is not written to the old one", async () => {
+	const t = await setup({ "a.txt": START });
+	await t.edit("finish", "FINISH");
+	await t.open();
+	await t.keys(`:saveas ${t.path("b.txt")}<CR>`);
+	await until("saved", () => existsSync(t.path("b.txt")));
+	await t.keys("ggA for-b<Esc>");
+	await until("typed", t.modified);
+	await t.keys(" rR");
+	await until("refused", async () => /No pending change in this file/.test(await t.said()));
+	assert.equal(await t.buffer(), "start for-b\nkeep\nFINISH");
+	assert.equal(await t.modified(), true);
+	assert.equal(t.get(), "start\nkeep\nFINISH\n");
+	assert.equal(t.review.pending().length, 1);
+	// The old file can still be reviewed.
+	await t.keys(":w<CR>]r");
+	await until("a.txt", async () => (await t.name()) === "a.txt" && (await t.drawn()) === "+3, -3 finish");
+});
+
+test("text that is only marked as unmodified keeps the pane open too", async () => {
+	const t = await setup({ "a.txt": START });
+	await t.edit("finish", "FINISH");
+	await t.open();
+	await t.keys("ggA draft<Esc>:set nomodified<CR>");
+	await until("typed", async () => (await t.buffer()).startsWith("start draft") && !(await t.modified()));
+	assert.equal(await t.check(), true);
+	t.send({ t: "close" });
+	await until("it stays", () => t.messages.some((it) => it.t === "dirty"));
+	assert.equal(t.exited(), false);
+});
+
 test("goes to unsaved text when nothing is pending", async () => {
 	const t = await drafted("ggA draft<Esc>");
 	await t.hide();
@@ -928,6 +1023,8 @@ test("merge: both sides, and mine where they overlap", async () => {
 	const t = await setup({});
 	const merge = (...texts: string[]) =>
 		t.lua(`local M = dofile(vim.env.PNUT_REVIEW_LUA); local text, conflict = M.merge(${texts.map((it) => JSON.stringify(it)).join(", ")}); return { text, conflict }`);
+	assert.deepEqual(await merge("", "y\n\n", ""), ["y\n\n", false]);
+	assert.deepEqual(await merge("", "", "\n"), ["\n", false]);
 	assert.deepEqual(await merge("a\nb\nc\n", "a\nb\nc\nd\n", "x\na\nb\nc\n"), ["x\na\nb\nc\nd\n", false]);
 	assert.deepEqual(await merge("a\nb\nc\n", "a\nB\nc\n", "a\nbb\nc\nd\n"), ["a\nB\nc\nd\n", true]);
 	assert.deepEqual(await merge("a\nb\n", "a\n", "a\nb\nc\n"), ["a\nc\n", false]);

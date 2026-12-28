@@ -30,7 +30,7 @@ The box also has **Keep all** and **Undo all** buttons, for fullscreen mode. `/r
 
 A line above the text shows where you are, such as `Change 2/4 · file 1/3`, and the main keys. It counts what is still pending in all files, so the totals go down as you go. It is Neovim's `winbar`, set only in windows with a reviewed file. If you use a winbar yourself, that stays, and the same hint is shown above each change instead.
 
-Keep and Undo act on the change under the cursor, then move to the next one. If you had edited the change, or the agent created the file, the label beside it says what Undo does there.
+Keep and Undo act on the change under the cursor, then move to the next one. If you had edited the change, or the agent created the file, that line and the label beside the change say what Undo does there, such as `undo deletes file`. In reviewed files these keys go before mappings of your own.
 
 Undo in the review is not Neovim's `u`: `u` takes back your own typing, see below.
 

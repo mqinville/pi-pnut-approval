@@ -57,9 +57,9 @@ export class ReviewBox implements Component {
 		for (const it of this.shown(files)) {
 			const note = `${it.created ? "new, " : ""}${it.changes} change${it.changes === 1 ? "" : "s"}`;
 			const row = (note: string) => `${theme.fg("dim", note)}  ${size(it)} `;
-			const long = row(`${note}, reverted in buffer, not saved`);
-			const fits = visibleWidth(long) + Math.min(visibleWidth(it.label) + 2, 20) <= inner;
-			out.push(edge("│") + line(` ${it.label} `, it.reverted && fits ? long : row(note), " ") + edge("│"));
+			const rows = [...(it.reverted ? [row(`${note}, reverted in buffer, not saved`), row(`${note}, unsaved`)] : []), row(note)];
+			const right = rows.find((text) => visibleWidth(text) + Math.min(visibleWidth(it.label) + 2, 20) <= inner) ?? row(note);
+			out.push(edge("│") + line(` ${it.label} `, right, " ") + edge("│"));
 		}
 		const more = files.length - this.shown(files).length;
 		if (more) out.push(edge("│") + line(theme.fg("dim", ` … ${more} more files`), "", " ") + edge("│"));

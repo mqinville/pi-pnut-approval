@@ -151,6 +151,26 @@ export function restored({ base, last }: Rec, { a, b, c, d, mine }: Change): str
 	return whole([last.slice(0, c), text, last.slice(d)]).slice(c, c + text.length);
 }
 
+/**
+ * Settle every change, as settle() would from the last one to the first, but without copying the file for each of them.
+ * Without a result the file has to be deleted.
+ */
+export function settleEvery(rec: Rec, action: "accept" | "reject"): Rec | undefined {
+	const { base, last } = rec;
+	if (action === "accept") return { created: false, base: last, last, changes: [] };
+	const [first, ...others] = rec.changes;
+	const pieces: string[][] = [];
+	let at = 0;
+	for (const { a, b, c, d, mine } of others) {
+		pieces.push(last.slice(at, c), mine ?? base.slice(a, b));
+		at = d;
+	}
+	// The first change can bring another first line, and with it another line ending for a newline that is added. So it
+	// comes after the others.
+	const now = settle({ ...rec, last: whole([...pieces, last.slice(at)]), changes: [first] }, 0, action);
+	return now && { ...now, base: now.last };
+}
+
 /** Settle change `index`. Without a result the file has to be deleted. */
 export function settle(rec: Rec, index: number, action: "accept" | "reject"): Rec | undefined {
 	const { a, b, c, d, mine } = rec.changes[index];

@@ -353,6 +353,111 @@ test("a failed write leaves the review as it was", async () => {
 	assert.equal(t.count(), "");
 });
 
+/** Pairs of a line that stays and one that changes. */
+const pairs = (n: number, word: string) => Array.from({ length: n }, (_, i) => `same${i}\n${word}${i}\n`).join("");
+
+test("settling a whole file is the same as settling its changes one by one", async () => {
+	for (const action of ["reject", "accept"] as const) {
+		for (const unsaved of [false, true]) {
+			const results = [];
+			for (const how of ["file", "all", "changes"] as const) {
+				if (how === "all" && unsaved) continue;
+				const t = setup();
+				t.put("\uFEFFone\r\ntwo\r\nthree\nfour\nfive\nsix\nseven\neight");
+				await t.write("\uFEFFONE\ntwo\r\nTHREE\nfour\nfive\nadded\nsix\neight\nlast");
+				t.put(t.get().replace("THREE", "mine").replace("six\n", "six\nmy own\n"));
+				const text = unsaved ? t.get().replace("added", "unsaved") : undefined;
+				const { changes } = await t.review.view(t.file, undefined, text);
+				assert.equal(changes.length, 4);
+				let kept = false;
+				if (how === "all") kept = (await t.review.settleAll(action, t.review.snapshot())).kept.length > 0;
+				// The last one first, as then the lines in the notes are those of the file as it was shown.
+				for (let i = how === "file" ? 0 : changes.length - 1; how !== "all" && i >= 0; i--) {
+					const reply = await t.act(action, i, { scope: how === "file" ? "file" : "change", ...(i === (how === "file" ? 0 : 3) && { text }) });
+					assert.equal(reply.disk, t.get());
+					kept ||= !!reply.kept;
+				}
+				assert.equal(t.count(t.open()), "");
+				const notes = t.open().notes.map((it) => ({ ...it, path: "" }));
+				results.push({ disk: t.get(), kept, notes: how === "changes" ? notes.reverse() : notes });
+			}
+			for (const it of results) assert.deepEqual(it, results.at(-1));
+			const [{ disk, kept, notes }] = results;
+			assert.equal(kept, action === "reject");
+			assert.deepEqual(notes.map((it) => it.line), action === "reject" ? [1, 3, 6, 9] : []);
+			assert.ok(disk.startsWith(action === "reject" ? "\uFEFFone\r\ntwo\r\nmine\n" : "\uFEFFONE\ntwo\r\nmine\n"));
+		}
+	}
+});
+
+test("settling a whole file that can't be written or deleted leaves everything as it was", async () => {
+	const t = setup();
+	t.put(pairs(20, "before"));
+	await t.write(pairs(20, "after"));
+	await t.write("new\n", "sub/new.txt");
+	const [state, rec] = [t.get(join(t.root, "state", "state.json")), t.review.files.get(t.file)];
+	const { token } = await t.review.view(t.file, undefined);
+	chmodSync(t.file, 0o400);
+	chmodSync(join(t.root, "sub"), 0o500);
+	await assert.rejects(t.review.act({ path: t.file, token, action: "reject", scope: "file" }), /EACCES/);
+	const { failed, kept, changed } = await t.review.settleAll("reject", t.review.snapshot());
+	assert.deepEqual([failed.length, kept, changed], [2, [], []]);
+	assert.equal(t.get(), pairs(20, "after"));
+	assert.equal(t.count(), "20,1");
+	assert.equal(t.review.files.get(t.file), rec);
+	assert.deepEqual(t.review.notes, []);
+	assert.equal(t.get(join(t.root, "state", "state.json")), state);
+	chmodSync(t.file, 0o600);
+	chmodSync(join(t.root, "sub"), 0o700);
+	assert.deepEqual((await t.review.settleAll("reject")).failed, []);
+	assert.equal(t.get(), pairs(20, "before"));
+	assert.ok(!existsSync(join(t.root, "sub/new.txt")));
+	assert.equal(t.review.notes.length, 21);
+});
+
+test("settling a whole file does not copy it for every change", async () => {
+	const { slice } = Array.prototype;
+	for (const scope of ["all", "file"]) {
+		for (const action of ["accept", "reject"] as const) {
+			const n = 1000;
+			const t = setup();
+			t.put(pairs(n, "before"));
+			await t.write(pairs(n, "after"));
+			const { token, changes } = await t.review.view(t.file, undefined);
+			assert.equal(changes.length, n);
+			let copied = 0;
+			Array.prototype.slice = function (...args) {
+				const out = slice.apply(this, args);
+				copied += out.length;
+				return out;
+			};
+			try {
+				if (scope === "all") await t.review.settleAll(action);
+				else assert.ok((await t.review.act({ path: t.file, token, action, scope: "file" })).ok);
+			} finally {
+				Array.prototype.slice = slice;
+			}
+			assert.equal(t.get(), pairs(n, action === "accept" ? "after" : "before"));
+			assert.equal(t.review.notes.length, action === "accept" ? 0 : n);
+			assert.ok(copied <= 20 * 2 * n, `${scope}, ${action}: ${copied} lines copied for a file of ${2 * n}`);
+		}
+	}
+});
+
+test("more rejections than a call can have arguments are told, and told again", async () => {
+	const n = 200_000;
+	const t = setup();
+	t.put(pairs(n, "before"));
+	await t.write(pairs(n, "after"));
+	await t.write("new\n", "b.txt");
+	assert.deepEqual((await t.review.settleAll("reject")).failed, []);
+	assert.equal(t.get(), pairs(n, "before"));
+	assert.equal(t.review.notes.length, n + 1);
+	const { content } = t.review.take(t.root, () => false)!;
+	assert.match(content, /200,001 rejected changes in 2 files/);
+	assert.equal(t.review.take(t.root, () => false)!.content, content);
+});
+
 test("everything survives a reload", async () => {
 	const t = setup();
 	t.put(`${lines(1, 9)}end`);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fold, type Rec, record, settle } from "../src/changes.ts";
+import { fold, type Rec, record, restored, settle, settleEvery } from "../src/changes.ts";
 import { diff, split } from "../src/lines.ts";
 
 const text = (...lines: (string | number)[]) => lines.map((line) => `${line}\n`);
@@ -268,4 +268,62 @@ test("random histories: no line of the user is lost, and settling is exact", () 
 		if (!rec.changes.length) assert.deepEqual(bare(rec.base), bare(rec.last));
 		assert.ok(rec.last.slice(0, -1).every((line) => line.endsWith("\n")), "no glued lines");
 	}
+});
+
+/** What settling every change means: one by one, from the last to the first. */
+function oneByOne(rec: Rec, action: "accept" | "reject"): Rec | undefined {
+	let now: Rec | undefined = rec;
+	for (let i = rec.changes.length - 1; i >= 0; i--) now = settle(now!, i, action);
+	return now;
+}
+
+test("settling every change at once: line endings follow the first line as it was at each change", () => {
+	// The text of the user has no newline at the end, and the agent then added lines after it.
+	for (const [first, agentFirst] of [["a\r\n", "A\n"], ["a\n", "A\r\n"], ["a\n", "a\n"], ["a\r\n", "a\r\n"]]) {
+		let rec = record(undefined, [first, "b\n", "c\n"], [agentFirst, "b\n", "C\n"]);
+		rec = fold(rec, [agentFirst, "b\n", "mine"]);
+		rec = record(rec, rec.last, [agentFirst, "b\n", "C\n", "d\n"]);
+		rec = fold(rec, [...rec.last, "e\n"]);
+		assert.equal(rec.changes.length, first === agentFirst ? 1 : 2);
+		const expected = [first, "b\n", `mine${agentFirst.endsWith("\r\n") ? "\r\n" : "\n"}`, "e\n"];
+		assert.deepEqual(oneByOne(rec, "reject")!.last, expected);
+		assert.deepEqual(settleEvery(rec, "reject")!.last, expected);
+	}
+});
+
+test("random histories: settling every change at once is the same as one by one", () => {
+	const { next } = random(23);
+	const pick = <T>(...them: T[]) => them[Math.floor(next() * them.length)];
+	const some = (n: number, word: string) => Array.from({ length: Math.floor(next() * n) }, () => `${pick("a", "b", "c", word)}${pick("\n", "\n", "\r\n")}`);
+	/** Replace a random range, often at one of the ends, and now and then leave out the last newline. */
+	const edit = (x: string[], word: string) => {
+		const at = pick(0, x.length, Math.floor(next() * (x.length + 1)));
+		const text = split([...x.slice(0, at), ...some(4, word), ...x.slice(at + Math.floor(next() * 3))].map((it) => (it.endsWith("\n") ? it : `${it}\n`)).join(""));
+		if (text.length && next() < 0.4) text.push(text.pop()!.replace(/\r?\n$/, "") || "z");
+		return text;
+	};
+	const seen = { many: 0, mine: 0, open: 0, deleted: 0, created: 0, emptied: 0, endings: 0 };
+	for (let i = 0; i < 20000; i++) {
+		const start = next() < 0.15 ? null : edit(some(14, "start"), "start");
+		let rec = record(undefined, start, edit(start ?? [], "agent"));
+		for (let step = pick(0, 4, 8, 16); step > 0; step--) rec = next() < 0.5 ? record(rec, rec.last, edit(rec.last, `agent${step}`)) : fold(rec, edit(rec.last, `user${step}`));
+		if (!rec.changes.length) continue;
+		const before = structuredClone(rec);
+		for (const action of ["accept", "reject"] as const) {
+			const [expected, now] = [oneByOne(rec, action), settleEvery(rec, action)];
+			assert.deepEqual(now?.last, expected?.last, JSON.stringify([action, rec]));
+			assert.deepEqual(now?.changes, expected?.changes);
+			if (action === "accept") continue;
+			seen.many += Number(rec.changes.length > 2);
+			seen.mine += Number(rec.changes.some((it) => it.mine));
+			seen.open += Number(rec.changes.some((it) => it.d < rec.last.length && it.mine?.length && !it.mine.at(-1)!.endsWith("\n")));
+			seen.created += Number(rec.created && !!now);
+			seen.deleted += Number(!now);
+			seen.emptied += Number(now?.last.length === 0);
+			const ending = (x?: string[]) => x?.[0]?.endsWith("\r\n");
+			seen.endings += Number(rec.changes.length > 1 && !!now && ending(now.last) !== ending(rec.last) && rec.changes.slice(1).some((it) => restored(rec, it).join("") !== (it.mine ?? rec.base.slice(it.a, it.b)).join("")));
+		}
+		assert.deepEqual(rec, before, "the record is left as it was: settling can still fail");
+	}
+	for (const [what, n] of Object.entries(seen)) assert.ok(n > 10, `${what}: ${n}`);
 });

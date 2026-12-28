@@ -167,6 +167,7 @@ local function receive(line)
     if done then done(message) end
   elseif message.t == "state" then
     M.files = message.files
+    M.update_hints()
     for _, win in ipairs(api.nvim_list_wins()) do
       local buf = api.nvim_win_get_buf(win)
       if M.bufs[buf] then M.refresh(buf) end
@@ -226,16 +227,57 @@ local function removed(change)
   return vim.split((change.old:gsub("\n$", "")), "\n", { plain = true })
 end
 
---- What a reject does, where that is not going back to what was there before the agent.
-local function outcome(change)
-  if not change.mine then return "" end
-  if change.keeps then return " with your edits, reject keeps this text" end
-  if change.old == "" then return " with your edits, reject restores your version, which has nothing here" end
-  return " with your edits, reject restores your text"
+--- What Undo does (a "reject" for pi), where that is not going back to what was there before the agent.
+local function outcome(change, created)
+  if not change.mine then return created and ", Undo deletes it" or "" end
+  if change.keeps then return " with your edits, Undo leaves this text" end
+  if change.old == "" then return " with your edits, Undo restores your version, which has nothing here" end
+  return " with your edits, Undo restores your text"
+end
+
+-- The keys of the review in the order of the help, and by the name used here: how they are typed.
+local keys, typed = {}, {}
+
+local function nothing_left() notify(("Nothing left to review. %s goes back to the chat."):format(typed.chat)) end
+
+--- Where a buffer is in the review: its file, the changes in the files before it, and the changes in all files.
+local function progress(buf)
+  local st, file, before, total = M.bufs[buf], nil, 0, 0
+  for i, it in ipairs(M.files) do
+    local same = it.path == st.path
+    if same then file, before = i, total end
+    -- What is drawn, once it is: unsaved changes may have undone a change.
+    total = total + (same and st.token and #st.changes or it.changes)
+  end
+  return file, before, total
+end
+
+--- The longest text that fits: progress and the main keys. `index` is the change in the buffer, if there is one.
+local function hint(buf, index, width)
+  local file, before, total = progress(buf)
+  local help = typed.help .. " help"
+  local options
+  if total == 0 then
+    local chat = typed.chat .. " chat"
+    options = { { "Nothing pending", chat, help }, { "Nothing pending", chat }, { "Nothing pending" }, { typed.chat } }
+  else
+    local here = file and index
+    local count = here and ("%d/%d"):format(before + index, total) or ("%d pending"):format(total)
+    local place = here and "Change " .. count or count
+    local files = file and ("file %d/%d"):format(file, #M.files) or ("%d file%s"):format(#M.files, #M.files == 1 and "" or "s")
+    local main = here and { place, files, typed.keep .. " keep", typed.undo .. " undo", help } or { place, files, typed.next .. " next", help }
+    options = { main, { place, files, help }, { place, help }, { count, help }, { count, typed.help }, { typed.help } }
+  end
+  for _, parts in ipairs(options) do
+    local text = " " .. table.concat(parts, " · ")
+    if vim.fn.strdisplaywidth(text) <= width then return text end
+  end
+  return ""
 end
 
 local function draw(buf)
   local st = M.bufs[buf]
+  local _, before, total = progress(buf)
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   for i, change in ipairs(st.changes) do
     local row = row_of(buf, change)
@@ -244,8 +286,9 @@ local function draw(buf)
         api.nvim_buf_set_extmark(buf, ns, line, 0, { line_hl_group = "PnutReviewAdd", priority = 90 })
       end
     end
-    local label = (" %d/%d%s%s"):format(i, #st.changes, st.created and " new file" or "", outcome(change))
+    local label = (" %d/%d%s%s"):format(before + i, total, st.created and " new file" or "", outcome(change, st.created))
     local lines = vim.tbl_map(function(text) return virtual(text, vim.o.columns) end, removed(change))
+    if st.hint_width then lines[#lines + 1] = { { hint(buf, i, st.hint_width), "PnutReviewBar" } } end
     api.nvim_buf_set_extmark(buf, ns, row, 0, {
       virt_lines = #lines > 0 and lines or nil,
       -- After the last line of the file there is no line to be above of.
@@ -254,11 +297,13 @@ local function draw(buf)
       virt_text_pos = change.count > 0 and "eol" or "right_align",
     })
   end
+  M.update_hints()
 end
 
-local function current(buf)
+--- The change under the cursor of a window, by default the current one.
+local function current(buf, win)
   local st = M.bufs[buf]
-  local line = api.nvim_win_get_cursor(0)[1] - 1
+  local line = api.nvim_win_get_cursor(win or 0)[1] - 1
   for i, change in ipairs(st and st.changes or {}) do
     local row = row_of(buf, change)
     if line == row or (line >= change.start and line < change.start + change.count) then return i end
@@ -273,10 +318,108 @@ local function go(buf, index)
   api.nvim_win_set_cursor(0, { row + 1, 0 })
   vim.cmd("normal! zvzz")
   -- Removed lines above the first line of the window are only visible as filler.
-  local count = #removed(change)
+  local count = #removed(change) + (M.bufs[buf].hint_width and 1 or 0)
   if count > 0 and (row == 0 or vim.fn.line("w0") == row + 1) then
     vim.fn.winrestview({ topline = row + 1, topfill = math.min(count, api.nvim_win_get_height(0) - 1) })
   end
+end
+
+-- The hint is in the 'winbar' of windows that show a reviewed file. This is how such a value is told from the user's.
+local BAR = "%#PnutReviewBar#"
+
+--- Show the hint everywhere as it should be now. A winbar of the user's stays: then the hint is above each change instead.
+local function show_hints()
+  local widths = {}
+  for _, win in ipairs(api.nvim_list_wins()) do
+    local buf = api.nvim_win_get_buf(win)
+    local old = api.nvim_get_option_value("winbar", { win = win })
+    local ours = vim.startswith(old, BAR)
+    local new = ""
+    if M.bufs[buf] and api.nvim_win_get_config(win).relative == "" then
+      local width = api.nvim_win_get_width(win)
+      if vim.go.winbar ~= "" or (old ~= "" and not ours) then
+        width = width - vim.fn.getwininfo(win)[1].textoff
+        widths[buf] = math.min(widths[buf] or width, width)
+      elseif ours or api.nvim_win_get_height(win) > 2 then
+        new = BAR .. hint(buf, current(buf, win), width):gsub("%%", "%%%%")
+      end
+    end
+    if new ~= old and (new ~= "" or ours) then api.nvim_set_option_value("winbar", new, { win = win, scope = "local" }) end
+  end
+  for buf, st in pairs(M.bufs) do
+    if st.hint_width ~= widths[buf] then
+      st.hint_width = widths[buf]
+      -- If the buffer has changed since, it is about to be drawn anyway.
+      if st.token and api.nvim_buf_is_loaded(buf) and api.nvim_buf_get_changedtick(buf) == st.tick then draw(buf) end
+    end
+  end
+end
+
+local hints_due = false
+--- The same, soon and once for whatever happens until then.
+function M.update_hints()
+  if hints_due then return end
+  hints_due = true
+  vim.schedule(function()
+    hints_due = false
+    show_hints()
+  end)
+end
+
+-- ---- Help -----------------------------------------------------------------------------------------------------
+
+local help
+
+--- Returns true if it was open.
+local function close_help()
+  local it = help
+  help = nil
+  if not it or not api.nvim_win_is_valid(it.win) then return false end
+  local inside = api.nvim_get_current_win() == it.win
+  api.nvim_win_close(it.win, true)
+  if inside and api.nvim_win_is_valid(it.from) then api.nvim_set_current_win(it.from) end
+  return true
+end
+
+--- Fit the help into the screen as it is now.
+local function place_help()
+  if not help or not api.nvim_win_is_valid(help.win) then return end
+  local columns, rows = vim.o.columns - 2, vim.o.lines - vim.o.cmdheight - 2
+  local width = math.max(1, math.min(help.width, columns))
+  local at = { relative = "editor", row = 0, col = math.max(0, math.floor((columns - width) / 2)), width = width, height = 1 }
+  api.nvim_win_set_config(help.win, at)
+  local wanted = api.nvim_win_text_height(help.win, {}).all
+  at.height = math.max(1, math.min(wanted, rows))
+  at.row = math.max(0, math.floor((rows - at.height) / 2))
+  at.footer = wanted > rows and width > 20 and " q close · j/k more " or " q close "
+  api.nvim_win_set_config(help.win, at)
+end
+
+function M.help()
+  local rows = vim.list_extend({}, keys)
+  rows[#rows + 1] = { "Undo", "puts back what was there before the agent, and deletes a new file. Where you had edited the agent's change, it leaves or restores your text: the label beside the change says which." }
+  rows[#rows + 1] = { "u", "Neovim's undo, for your own typing. After an Undo here it brings the agent's text back." }
+  local indent = 0
+  for _, row in ipairs(rows) do indent = math.max(indent, vim.fn.strdisplaywidth(row[1]) + 2) end
+  -- No line break inside a key.
+  local lines = vim.tbl_map(function(row) return " " .. row[1]:gsub(" ", "\194\160") .. (" "):rep(indent - vim.fn.strdisplaywidth(row[1])) .. row[2] end, rows)
+  local buf = api.nvim_create_buf(false, true)
+  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].bufhidden = "wipe"
+  local from = api.nvim_get_current_win()
+  local win = api.nvim_open_win(buf, true, { relative = "editor", row = 0, col = 0, width = 1, height = 1, style = "minimal", border = "rounded", title = " Review " })
+  for name, value in pairs({ wrap = true, linebreak = true, breakindent = true, breakindentopt = "min:12,shift:" .. indent, scrolloff = 0, winfixbuf = true }) do
+    api.nvim_set_option_value(name, value, { win = win, scope = "local" })
+  end
+  help = { win = win, from = from, width = 64 }
+  place_help()
+  for _, lhs in ipairs({ "q", "<Esc>" }) do vim.keymap.set("n", lhs, close_help, { buffer = buf, nowait = true, desc = "Close" }) end
+  api.nvim_create_autocmd("WinLeave", { group = group, buffer = buf, callback = function()
+    vim.schedule(function()
+      if help and help.win == win and api.nvim_get_current_win() ~= win then close_help() end
+    end)
+  end })
 end
 
 -- ---- Keeping up with the file ---------------------------------------------------------------------------------
@@ -471,11 +614,15 @@ end
 
 --- Show a file at one of its changes; a negative index counts from the end.
 function M.open_file(file, index)
-  if not file then return notify("Nothing left to review.") end
+  if not file then return nothing_left() end
   if vim.fn.mode() ~= "n" then vim.cmd("stopinsert") end
+  -- Or the file would open in its window.
+  close_help()
   enter(file.path)
   local buf = api.nvim_get_current_buf()
   if not M.bufs[buf] and not watch(buf, file.path) then return explain(file.path) end
+  -- Before the change is brought into view, because it may take a line.
+  show_hints()
   M.refresh(buf, function()
     if api.nvim_get_current_buf() ~= buf then return end
     local count = #M.bufs[buf].changes
@@ -503,7 +650,7 @@ function M.move(step)
     local inside = current(buf) == i
     if not inside and ((step > 0 and row > line) or (step < 0 and row < line)) then return go(buf, i) end
   end
-  if #M.files == 0 then return notify("Nothing left to review.") end
+  if #M.files == 0 then return nothing_left() end
   local at = file_index(st and st.path or blocked[buf]) or (step > 0 and 0 or 1)
   M.open_file(M.files[(at - 1 + step) % #M.files + 1], step > 0 and 1 or -1)
 end
@@ -571,7 +718,7 @@ function M.comment()
   local st = M.bufs[buf]
   local shown = st and { token = st.token, change = current(buf) }
   if not shown or not shown.change then return M.act("reject", "change") end
-  vim.ui.input({ prompt = "Why reject this change? ", default = comment_draft }, function(comment)
+  vim.ui.input({ prompt = "Why undo this change? ", default = comment_draft }, function(comment)
     if not comment then return end
     comment_draft = comment
     M.act("reject", "change", vim.trim(comment) ~= "" and comment or nil, shown)
@@ -579,7 +726,7 @@ function M.comment()
 end
 
 function M.list()
-  if #M.files == 0 then return notify("Nothing left to review.") end
+  if #M.files == 0 then return nothing_left() end
   vim.ui.select(M.files, {
     prompt = "Pending files",
     format_item = function(file) return ("%s (%d)"):format(file.label, file.changes) end,
@@ -594,10 +741,13 @@ local function highlights()
   api.nvim_set_hl(0, "PnutReviewAdd", { link = "DiffAdd", default = true })
   api.nvim_set_hl(0, "PnutReviewDelete", { link = "DiffDelete", default = true })
   api.nvim_set_hl(0, "PnutReviewLabel", { link = "Comment", default = true })
+  api.nvim_set_hl(0, "PnutReviewBar", { link = "PnutReviewLabel", default = true })
 end
 
 highlights()
 api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
+api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "BufEnter", "BufWinEnter", "WinEnter", "WinNew", "WinResized" }, { group = group, callback = M.update_hints })
+api.nvim_create_autocmd("VimResized", { group = group, callback = place_help })
 
 api.nvim_create_autocmd({ "BufReadPost", "BufNewFile", "BufWritePost", "BufModifiedSet" }, {
   group = group,
@@ -611,16 +761,27 @@ api.nvim_create_autocmd({ "BufUnload", "BufFilePost" }, {
 -- What the user's config has opened already.
 for _, buf in ipairs(api.nvim_list_bufs()) do remember(buf) end
 
-local function map(lhs, desc, callback) vim.keymap.set("n", lhs, callback, { desc = desc }) end
-map("]r", "Next change", function() M.move(1) end)
-map("[r", "Previous change", function() M.move(-1) end)
-map("<leader>ra", "Accept change", function() M.act("accept", "change") end)
-map("<leader>rr", "Reject change", function() M.act("reject", "change") end)
-map("<leader>rc", "Reject with a comment", M.comment)
-map("<leader>rA", "Accept file", function() M.act("accept", "file") end)
-map("<leader>rR", "Reject file", function() M.act("reject", "file") end)
-map("<leader>rl", "List pending files", M.list)
-map("<leader>rq", "Back to the chat", function() request({ t = "hide" }) end)
+--- Map a key and add it to the help, as it is really typed: with the user's leader. `name` is for the texts above.
+--- In the help, a key closes that first. One that settles something does no more than that: the help was in front of it.
+local function map(name, lhs, desc, callback, settles)
+  vim.keymap.set("n", lhs, function()
+    if not (close_help() and settles) then callback() end
+  end, { desc = desc })
+  local key = vim.fn.keytrans(vim.fn.maparg(lhs, "n", false, true).lhsraw)
+  key = key:gsub("^<Space>", "Space "):gsub("<lt>", "<"):gsub("<Bar>", "|"):gsub("<Bslash>", "\\")
+  typed[name] = key
+  keys[#keys + 1] = { key, desc }
+end
+map("keep", "<leader>ra", "Keep change", function() M.act("accept", "change") end, true)
+map("undo", "<leader>rr", "Undo change", function() M.act("reject", "change") end, true)
+map("comment", "<leader>rc", "Undo with a comment", M.comment, true)
+map("keep_file", "<leader>rA", "Keep file", function() M.act("accept", "file") end, true)
+map("undo_file", "<leader>rR", "Undo file", function() M.act("reject", "file") end, true)
+map("next", "]r", "Next change", function() M.move(1) end)
+map("previous", "[r", "Previous change", function() M.move(-1) end)
+map("list", "<leader>rl", "List pending files", M.list)
+map("chat", "<leader>rq", "Back to the chat", function() request({ t = "hide" }) end)
+map("help", "<leader>r?", "Help", M.help, true)
 pcall(function() require("which-key").add({ { "<leader>r", group = "review" } }) end)
 
 connect()

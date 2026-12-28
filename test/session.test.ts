@@ -33,6 +33,7 @@ async function setup(more: object = {}) {
 	const faux = fauxProvider({ provider: "faux" });
 	const statuses: Record<string, string | undefined> = {};
 	const said: string[] = [];
+	const offered: string[][] = [];
 	const answers: any[] = [];
 	const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text };
 	let box: any;
@@ -66,8 +67,9 @@ async function setup(more: object = {}) {
 		notify: (text: string) => said.push(text),
 		setStatus: (key: string, text?: string) => (statuses[key] = text),
 		setWidget: (_key: string, make?: (tui: any, theme: any) => any) => (box = make?.({ requestRender() {} }, theme)),
-		select: async (title: string) => {
+		select: async (title: string, options: string[]) => {
 			said.push(title);
+			offered.push(options);
 			const answer = answers.shift();
 			return typeof answer === "function" ? answer() : answer;
 		},
@@ -99,6 +101,7 @@ async function setup(more: object = {}) {
 		faux,
 		file,
 		said,
+		offered,
 		answers,
 		ask,
 		socketPath,
@@ -141,7 +144,7 @@ test("off by default; /review turns it on and off", async () => {
 	t.answers.push("Cancel");
 	await t.session.prompt("/review");
 	assert.equal(t.status(), "review: 2 changes in 1 file");
-	t.answers.push("Reject all");
+	t.answers.push("Undo all");
 	await t.session.prompt("/review");
 	assert.equal(t.get(), lines(1, 9).replace("line 1\n", "one\n"));
 	assert.equal(t.status(), undefined);
@@ -401,13 +404,14 @@ async function ask(t: Setup) {
 	return { answer: async (choice: string) => (answer.done(choice), await toggled) };
 }
 
-for (const choice of ["Keep all", "Reject all"]) {
+for (const choice of ["Keep all", "Undo all"]) {
 	test(`turning off, ${choice}: what the agent does while the question is open stays pending, and review stays on`, async () => {
 		const t = await setup();
 		t.put(lines(1, 9));
 		await t.session.prompt("/review");
 		await agent(t, edit("line 3\n", "three\n"), write("b.txt", "b\n"));
 		const question = await ask(t);
+		assert.deepEqual(t.offered.at(-1), ["Keep all", "Undo all", "Cancel"]);
 		await agent(t, edit("line 7\n", "seven\n"), write("c.txt", "c\n"));
 		await question.answer(choice);
 		// b.txt is as it was in the question. a.txt has changed and c.txt is new.
@@ -429,7 +433,7 @@ for (const choice of ["Keep all", "Reject all"]) {
 		await t.session.prompt("/review");
 		assert.equal(t.status(), undefined);
 		assert.equal(read(t, "c.txt"), choice === "Keep all" ? "c\n" : undefined);
-		if (choice === "Reject all") assert.equal(t.get(), lines(1, 9));
+		if (choice === "Undo all") assert.equal(t.get(), lines(1, 9));
 		await t.session.reload();
 		assert.equal(t.status(), undefined);
 		await agent(t, edit("line 1\n", "one\n"));
@@ -502,11 +506,11 @@ test("turning off: the user's save before the question is part of it, one during
 	const question = await ask(t);
 	t.put(t.get().replace("line 8", "mine too"));
 	const now = t.get();
-	await question.answer("Reject all");
+	await question.answer("Undo all");
 	assert.equal(t.get(), now);
 	assert.equal(t.status(), "review: 1 change in 1 file");
 	t.put(t.get().replace("line 7", "and this"));
-	t.answers.push("Reject all");
+	t.answers.push("Undo all");
 	await t.session.prompt("/review");
 	assert.equal(t.get(), lines(1, 6) + "and this\nmine too\nmine\n");
 	assert.equal(t.status(), undefined);
@@ -519,7 +523,7 @@ test("turning off: what can't be settled stays pending, with review on", async (
 	await t.session.prompt("/review");
 	await agent(t, edit("line 3\n", "three\n"), write("b.txt", "b\n"));
 	chmodSync(t.file, 0o400);
-	t.answers.push("Reject all");
+	t.answers.push("Undo all");
 	await t.session.prompt("/review");
 	assert.match(t.said.at(-1)!, /Review stays on/);
 	assert.match(t.said.at(-1)!, /EACCES/);
@@ -552,7 +556,7 @@ test("a question that outlives a reload settles nothing", async () => {
 		const old = t.session.prompt(command);
 		await asked.promise;
 		await t.session.reload();
-		answer.done(command === "/review" ? "Reject all" : true);
+		answer.done(command === "/review" ? "Undo all" : true);
 		await old;
 		assert.equal(read(t, "a.txt"), "a\n", command);
 		assert.equal(t.status(), "review: 1 change in 1 file");
@@ -571,7 +575,7 @@ test("a reload waits for a settlement that has begun", async ({ mock }) => {
 	const question = await ask(t);
 	const held = await holdFile(t.file);
 	const settling = called(mock, "settleAll");
-	const answered = question.answer("Reject all");
+	const answered = question.answer("Undo all");
 	await settling;
 	const reload = t.session.reload();
 	await t.shutdown.begun.promise;
@@ -651,7 +655,7 @@ test("turning off: a file that was missing and is back is still pending", async 
 	t.put(text);
 	const question = await ask(t);
 	assert.match(t.said.at(-1)!, /1 change in 1 file pending/);
-	await question.answer("Reject all");
+	await question.answer("Undo all");
 	assert.equal(t.get(), lines(1, 9));
 	assert.equal(t.status(), undefined);
 

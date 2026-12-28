@@ -1,6 +1,6 @@
 # pi-pnut-approval
 
-Review what a [pi](https://github.com/earendil-works/pi) agent changed, one change at a time, as an inline diff in your own Neovim. It works like Keep and Undo in Cursor and VS Code Copilot: edits reach the disk at once and the agent keeps working; accepting keeps a change, rejecting reverts it.
+Review what a [pi](https://github.com/earendil-works/pi) agent changed, one change at a time, as an inline diff in your own Neovim. It works like Keep and Undo in Cursor and VS Code Copilot: edits reach the disk at once and the agent keeps working. Keep leaves a change as it is, Undo takes it back.
 
 The review opens in a floating [Rex](https://www.superlogical.com/rex) pane, in the real files, with your config, theme and LSP. The files stay editable.
 
@@ -19,29 +19,31 @@ The box also has **Keep all** and **Undo all** buttons, for fullscreen mode. `/r
 | Key (review pane only) | Action |
 |---|---|
 | `]r` / `[r` | next / previous change, across files |
-| `<leader>ra` / `<leader>rr` | accept / reject change |
-| `<leader>rc` | reject with a comment |
-| `<leader>rA` / `<leader>rR` | accept / reject whole file |
+| `<leader>ra` / `<leader>rr` | keep / undo change |
+| `<leader>rc` | undo with a comment for the agent |
+| `<leader>rA` / `<leader>rR` | keep / undo whole file |
 | `<leader>rl` | list pending files |
 | `<leader>rq` | minimize the pane and return to the chat |
 
-Accept and reject act on the change under the cursor, then move to the next one.
+Keep and Undo act on the change under the cursor, then move to the next one. If you had edited the change, or the agent created the file, the label beside it says what Undo does there.
+
+Undo in the review is not Neovim's `u`: `u` takes back your own typing, see below.
 
 ## What to expect
 
 - **The diff is not against git.** It starts from the file as it was just before the agent first touched it, so your uncommitted work is not in it.
-- **Your own edits are not reviewed and survive a reject.** Where one overlaps the rejected change, your text stays and you get a warning. The whole change then stays as you left it, including lines of the agent around your edit. If the agent then overwrites your text, the diff shows your text as the old lines, and a reject restores it.
-- **Nothing happens to text you have not seen.** If the file changed since it was shown, accept and reject refuse and show it again.
-- **Rejecting a file the agent created deletes it**, unless you edited it.
-- **Unsaved changes are kept** when the agent edits the same file. Accepting or rejecting in a file with unsaved changes also saves them, without format-on-save.
-- **Undo (`u`) does not take back the agent's edits.** When the agent edits a file that is open in the pane, undo history starts again from there. After a reject, `u` does bring the text back, as an edit of yours.
-- **The agent is told what you rejected**, with your comment: at its next step while it works, otherwise with your next message. A rejection never starts a turn.
+- **Your own edits are not reviewed and survive Undo.** Where one overlaps the undone change, your text stays and you get a warning. The whole change then stays as you left it, including lines of the agent around your edit. If the agent then overwrites your text, the diff shows your text as the old lines, and Undo restores it.
+- **Nothing happens to text you have not seen.** If the file changed since it was shown, Keep and Undo refuse and show it again.
+- **Undoing a file the agent created deletes it**, unless you edited it.
+- **Unsaved changes are kept** when the agent edits the same file. Keep and Undo in a file with unsaved changes also save them, without format-on-save.
+- **Neovim's own undo (`u`) does not take back the agent's edits.** When the agent edits a file that is open in the pane, undo history starts again from there. After an Undo in the review, `u` does bring the agent's text back, as an unsaved edit of yours.
+- **The agent is told what you undid in the review**, with your comment: at its next step while it works, otherwise with your next message. This never starts a turn.
 - **Pending changes are saved with the session.** They survive `/reload`, closing the pane and restarting pi, and follow a `/fork`.
 
 ## Limits
 
 - Only pi's own `edit` and `write` are reviewed. What the agent changes with a shell command counts as an edit of yours, a formatter for example. Subagents are not covered.
-- Rejecting a new file leaves the folders that were created for it.
+- Undoing a new file leaves the folders that were created for it.
 - Deleted, renamed and binary files are not reviewed.
 - Pending changes do not follow `/wt`.
 

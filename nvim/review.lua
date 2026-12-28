@@ -210,12 +210,12 @@ local function removed(change)
   return vim.split((change.old:gsub("\n$", "")), "\n", { plain = true })
 end
 
---- What a reject does, where that is not going back to what was there before the agent.
-local function outcome(change)
-  if not change.mine then return "" end
-  if change.keeps then return " with your edits, reject keeps this text" end
-  if change.old == "" then return " with your edits, reject restores your version, which has nothing here" end
-  return " with your edits, reject restores your text"
+--- What Undo does (a "reject" for pi), where that is not going back to what was there before the agent.
+local function outcome(change, created)
+  if not change.mine then return created and ", Undo deletes it" or "" end
+  if change.keeps then return " with your edits, Undo leaves this text" end
+  if change.old == "" then return " with your edits, Undo restores your version, which has nothing here" end
+  return " with your edits, Undo restores your text"
 end
 
 local function draw(buf)
@@ -228,7 +228,7 @@ local function draw(buf)
         api.nvim_buf_set_extmark(buf, ns, line, 0, { line_hl_group = "PnutReviewAdd", priority = 90 })
       end
     end
-    local label = (" %d/%d%s%s"):format(i, #st.changes, st.created and " new file" or "", outcome(change))
+    local label = (" %d/%d%s%s"):format(i, #st.changes, st.created and " new file" or "", outcome(change, st.created))
     local lines = vim.tbl_map(function(text) return virtual(text, vim.o.columns) end, removed(change))
     api.nvim_buf_set_extmark(buf, ns, row, 0, {
       virt_lines = #lines > 0 and lines or nil,
@@ -551,7 +551,7 @@ function M.comment()
   local st = M.bufs[buf]
   local shown = st and { token = st.token, change = current(buf) }
   if not shown or not shown.change then return M.act("reject", "change") end
-  vim.ui.input({ prompt = "Why reject this change? ", default = comment_draft }, function(comment)
+  vim.ui.input({ prompt = "Why undo this change? ", default = comment_draft }, function(comment)
     if not comment then return end
     comment_draft = comment
     M.act("reject", "change", vim.trim(comment) ~= "" and comment or nil, shown)
@@ -594,11 +594,11 @@ for _, buf in ipairs(api.nvim_list_bufs()) do remember(buf) end
 local function map(lhs, desc, callback) vim.keymap.set("n", lhs, callback, { desc = desc }) end
 map("]r", "Next change", function() M.move(1) end)
 map("[r", "Previous change", function() M.move(-1) end)
-map("<leader>ra", "Accept change", function() M.act("accept", "change") end)
-map("<leader>rr", "Reject change", function() M.act("reject", "change") end)
-map("<leader>rc", "Reject with a comment", M.comment)
-map("<leader>rA", "Accept file", function() M.act("accept", "file") end)
-map("<leader>rR", "Reject file", function() M.act("reject", "file") end)
+map("<leader>ra", "Keep change", function() M.act("accept", "change") end)
+map("<leader>rr", "Undo change", function() M.act("reject", "change") end)
+map("<leader>rc", "Undo with a comment", M.comment)
+map("<leader>rA", "Keep file", function() M.act("accept", "file") end)
+map("<leader>rR", "Undo file", function() M.act("reject", "file") end)
 map("<leader>rl", "List pending files", M.list)
 map("<leader>rq", "Back to the chat", function() request({ t = "hide" }) end)
 pcall(function() require("which-key").add({ { "<leader>r", group = "review" } }) end)

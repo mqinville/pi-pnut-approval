@@ -131,6 +131,7 @@ test("draws added and removed lines, and moves through changes and files", async
 	assert.equal(await t.drawn(), "-4 line 5");
 	await t.keys("]r");
 	await until("new file", async () => (await t.name()) === "c.txt" && (await t.drawn()) === "+1");
+	assert.match(await t.labels(), /new file, Undo deletes it$/);
 	await t.keys("]r");
 	await until("around", async () => (await t.name()) === "a.txt" && (await t.line()) === "three");
 	await t.keys("[r");
@@ -175,6 +176,20 @@ test("a comment goes along with the rejection", async () => {
 	assert.equal(t.get(), lines(1, 5));
 	await until("reverted in the buffer", async () => (await t.buffer()) === lines(1, 5).trimEnd());
 	assert.equal(await t.modified(), false);
+});
+
+test("the keys are described with the words that pi uses", async () => {
+	const t = await setup({ "a.txt": lines(1, 5) });
+	const described = await t.lua(`local out = {}
+		for _, it in ipairs(vim.api.nvim_get_keymap("n")) do if it.lhs:match("^ r") then out[it.lhs] = it.desc end end
+		return out`);
+	assert.deepEqual([described[" ra"], described[" rr"], described[" rc"], described[" rA"], described[" rR"]], ["Keep change", "Undo change", "Undo with a comment", "Keep file", "Undo file"]);
+	await t.edit("line 3\n", "three\n");
+	await t.open();
+	await t.lua("vim.ui.input = function(opts) _G.asked = opts.prompt end");
+	await t.keys(" rc");
+	await until("asked", async () => (await t.lua("return _G.asked or ''")) === "Why undo this change? ");
+	assert.equal(t.review.pending().length, 1, "leaving the question undoes nothing");
 });
 
 test("unsaved changes survive an agent edit and an action, and :w still works without a question", async () => {
@@ -235,7 +250,7 @@ test("unsaved text where the agent edits: the buffer keeps it, with a warning", 
 	assert.match(await t.buffer(), /line 6\nmine\nline 8/);
 	assert.match(t.get(), /line 6\nseven\nline 8/);
 	await until("shown as a change with my edits", async () => (await t.drawn()) === "+3, +7, -3 line 3");
-	assert.equal(await t.labels(), "1/2|2/2 with your edits, reject keeps this text");
+	assert.equal(await t.labels(), "1/2|2/2 with your edits, Undo leaves this text");
 	await t.keys("7G rr");
 	await until("kept", async () => /your text was kept/.test(await t.said()));
 	assert.equal(t.get(), lines(1, 9).replace("line 3\n", "three\n").replace("line 7\n", "mine\n"));
@@ -248,7 +263,7 @@ test("the text that a reject restores is drawn before it is done", async () => {
 	await t.write("agent2\nb\n");
 	await t.open();
 	assert.equal(await t.drawn(), "+1, -1 and more, -1 mine");
-	assert.equal(await t.labels(), "1/1 with your edits, reject restores your text");
+	assert.equal(await t.labels(), "1/1 with your edits, Undo restores your text");
 	assert.equal(await t.lua("return vim.fn.winsaveview().topfill"), 2, "in view above the first line");
 	await t.keys(" rr");
 	await until("restored", () => t.get() === "mine\nand more\nb\n");
@@ -271,7 +286,7 @@ test("a reject that leaves the text alone draws nothing as removed", async () =>
 	t.put("mine\nb\n");
 	await t.open();
 	assert.equal(await t.drawn(), "+1");
-	assert.equal(await t.labels(), "1/1 with your edits, reject keeps this text");
+	assert.equal(await t.labels(), "1/1 with your edits, Undo leaves this text");
 	assert.equal(await t.lua("return vim.fn.winsaveview().topfill"), 0);
 	await t.keys(" rr");
 	await until("settled", () => t.review.pending().length === 0);
@@ -284,10 +299,10 @@ test("a new file with edits of the user shows what a reject leaves of it", async
 	t.put("mine\n");
 	await t.open();
 	assert.equal(await t.drawn(), "+1");
-	assert.equal(await t.labels(), "1/1 new file with your edits, reject keeps this text");
+	assert.equal(await t.labels(), "1/1 new file with your edits, Undo leaves this text");
 	await t.write("agent2\n");
 	await until("your version is drawn", async () => (await t.drawn()) === "+1, -1 mine");
-	assert.equal(await t.labels(), "1/1 new file with your edits, reject restores your text");
+	assert.equal(await t.labels(), "1/1 new file with your edits, Undo restores your text");
 	await t.keys(" rr");
 	await until("restored", () => t.get() === "mine\n");
 
@@ -296,7 +311,7 @@ test("a new file with edits of the user shows what a reject leaves of it", async
 	await t.write("agent2\n", "b.txt");
 	await t.open("b.txt");
 	assert.equal(await t.drawn(), "+1");
-	assert.equal(await t.labels(), "1/1 new file with your edits, reject restores your version, which has nothing here");
+	assert.equal(await t.labels(), "1/1 new file with your edits, Undo restores your version, which has nothing here");
 	await t.keys(" rr");
 	await until("emptied, not deleted", () => t.get("b.txt") === "");
 });

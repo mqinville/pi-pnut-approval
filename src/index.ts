@@ -12,6 +12,8 @@ import { PaneServer } from "./server.ts";
 import { trackedTools } from "./tools.ts";
 
 const SHORTCUT = "ctrl+alt+r";
+/** The answers that turn review off, and what each does with what is pending. */
+const TURN_OFF: Record<string, "accept" | "reject"> = { "Keep all": "accept", "Undo all": "reject" };
 const LUA = join(dirname(fileURLToPath(import.meta.url)), "..", "nvim", "review.lua");
 
 /** The review of a session that is being forked goes to the fork: it is about files on disk, and there is one disk. */
@@ -95,10 +97,11 @@ class Session {
 			// What the question is about. From here on it may change, or grow.
 			const shown = review.snapshot();
 			if (!shown.size) return await this.busy(this.turnOff());
-			const choice = await ctx.ui.select(`${this.count()} pending. Turn review off and`, ["Keep all", "Reject all", "Cancel"]);
+			const choice = await ctx.ui.select(`${this.count()} pending. Turn review off and`, [...Object.keys(TURN_OFF), "Cancel"]);
+			const action = choice === undefined ? undefined : TURN_OFF[choice];
 			// After a reload, another Session has the review.
-			if (this.ended || (choice !== "Keep all" && choice !== "Reject all")) return;
-			await this.busy(this.turnOff(choice === "Keep all" ? "accept" : "reject", shown));
+			if (this.ended || !action) return;
+			await this.busy(this.turnOff(action, shown));
 		} finally {
 			this.settling = false;
 		}

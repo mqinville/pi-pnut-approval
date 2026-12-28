@@ -1,14 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ReviewBox } from "./box.ts";
+import type { Rec } from "./changes.ts";
 import { label } from "./notes.ts";
 import { find, hidePane, openPane, type PaneRef, paneExists, showPane, unavailable } from "./rex.ts";
-import type { Rec } from "./changes.ts";
-import { type ActRequest, Review } from "./review.ts";
+import { type ActRequest, moveState, Review } from "./review.ts";
 import { PaneServer } from "./server.ts";
 import { trackedTools } from "./tools.ts";
 
@@ -336,10 +335,7 @@ export default function pnutApproval(pi: ExtensionAPI): void {
 		const { forked: from, left } = shared;
 		shared.forked = shared.left = undefined;
 		const dir = reviewDir(ctx);
-		if (event.reason === "fork" && from && existsSync(from) && !existsSync(dir)) {
-			mkdirSync(dirname(dir), { recursive: true });
-			renameSync(from, dir);
-		}
+		if (event.reason === "fork" && from) moveState(from, dir);
 		session = new Session(pi, ctx);
 		if (left) ctx.ui.notify(`Still pending in the session you left: ${left}. /resume it to review them.`, "info");
 		if (session.review.on) await run((it) => it.start())(ctx);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { type Action, Review, sha } from "../src/review.ts";
@@ -347,6 +347,73 @@ test("a broken state file is put aside", async () => {
 	mkdirSync(join(t.root, "state"));
 	t.put('{"on":true,"files":[]}', join(t.root, "state", "state.json"));
 	assert.equal(t.open().take(t.root, () => false), undefined);
+});
+
+test("what was put aside stays where the warning says, also when it happens again", async () => {
+	const t = setup();
+	const dir = join(t.root, "state");
+	const state = join(dir, "state.json");
+	mkdirSync(dir);
+	const broken = ["{", "[1", "\xff{"];
+	const places: string[] = [];
+	for (const [i, text] of broken.entries()) {
+		writeFileSync(state, text, { mode: 0o644 });
+		const review = t.open();
+		assert.equal(t.warnings.length, i + 1);
+		places.push(t.warnings.at(-1)!.match(/The old one is in (.+)$/)![1]);
+		assert.ok(!existsSync(state));
+		// Shutdown, empty and off; then once more after it was used.
+		review.save();
+		review.on = true;
+		review.save();
+		assert.equal(statSync(state).mode & 0o777, 0o600);
+		review.on = false;
+		review.save();
+		assert.ok(!existsSync(state), "the empty state itself is cleaned up");
+		t.open().save();
+		assert.equal(t.warnings.length, i + 1, "and it is not reported again");
+	}
+	assert.equal(places[0], `${state}.bad`);
+	assert.equal(new Set(places).size, broken.length);
+	for (const [i, place] of places.entries()) {
+		assert.equal(t.get(place), broken[i]);
+		assert.equal(statSync(place).mode & 0o777, 0o600);
+	}
+});
+
+test("cleaning up leaves files that are not the review's", async () => {
+	const t = setup();
+	const dir = join(t.root, "state");
+	t.review.save();
+	t.put("someone's\n", join(dir, "other.txt"));
+	t.review.on = false;
+	t.review.save();
+	assert.deepEqual(readdirSync(dir), ["other.txt"]);
+	unlinkSync(join(dir, "other.txt"));
+	t.review.save();
+	assert.ok(!existsSync(dir));
+	t.review.save();
+	assert.deepEqual(t.warnings, []);
+});
+
+test("a broken state file that can't be put aside is not overwritten", async () => {
+	const t = setup();
+	const dir = join(t.root, "state");
+	const state = join(dir, "state.json");
+	mkdirSync(dir);
+	t.put("{", state);
+	chmodSync(dir, 0o500);
+	const review = t.open();
+	assert.match(t.warnings.at(-1)!, /could not be moved/);
+	assert.doesNotMatch(t.warnings.at(-1)!, /The old one is in/);
+	review.on = true;
+	review.save();
+	assert.match(t.warnings.at(-1)!, /not saved/);
+	assert.equal(t.get(state), "{");
+	chmodSync(dir, 0o700);
+	review.save();
+	assert.equal(t.get(`${state}.bad`), "{");
+	assert.equal(t.open().on, true);
 });
 
 test("a file that an editor is saving right now is not taken for missing or cut short", async () => {

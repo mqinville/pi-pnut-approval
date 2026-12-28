@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,7 +28,7 @@ const edit = (oldText: string, newText: string, path = "a.txt") => fauxToolCall(
 const calls = (...it: any[]) => fauxAssistantMessage(it, { stopReason: "toolUse" });
 
 /** A real pi session with a scripted model, and a stand-in for Neovim. */
-async function setup() {
+async function setup(more: object = {}) {
 	const cwd = temp();
 	const faux = fauxProvider({ provider: "faux" });
 	const statuses: Record<string, string | undefined> = {};
@@ -51,6 +51,7 @@ async function setup() {
 		resourceLoader: loader,
 		sessionManager: pi.SessionManager.create(cwd, join(cwd, "sessions")),
 		settingsManager: pi.SettingsManager.inMemory({ compaction: { enabled: false } }),
+		...more,
 	});
 	const ui: any = {
 		notify: (text: string) => said.push(text),
@@ -571,6 +572,32 @@ test("a reload waits for an action of the pane that is under way, so it can't wr
 	assert.deepEqual(saved.files.map((it: any) => it.path), [join(t.cwd, "b.txt")]);
 	assert.equal(early, false);
 	assert.equal(t.get(), lines(1, 9));
+	t.session.dispose();
+});
+
+test("a saved review that can't be read stays available after reloads and a fork", async () => {
+	const t = await setup();
+	const dir = join(t.cwd, "sessions", "artifacts", t.session.sessionId, "review");
+	await t.session.reload({
+		beforeSessionStart: async () => {
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(join(dir, "state.json"), "{");
+		},
+	});
+	const place = t.said.at(-1)!.match(/The old one is in (.+)$/)![1];
+	await t.session.reload();
+	assert.equal(readFileSync(place, "utf8"), "{");
+
+	// A fork takes the review along, but not this.
+	await t.session.prompt("/review");
+	await agent(t, write("a.txt", "a\n"));
+	await t.session.extensionRunner.emit({ type: "session_shutdown", reason: "fork" });
+	const fork = await setup({ sessionStartEvent: { type: "session_start", reason: "fork" } });
+	assert.equal(fork.status(), "review: 1 change in 1 file");
+	assert.equal(readFileSync(place, "utf8"), "{");
+	assert.deepEqual(readdirSync(dir), ["state.json.bad"]);
+	assert.deepEqual(readdirSync(join(fork.cwd, "sessions", "artifacts", fork.session.sessionId, "review")), ["state.json"]);
+	fork.session.dispose();
 	t.session.dispose();
 });
 

@@ -30,6 +30,10 @@ show a line of yours as the agent's.
 The state is saved in `artifacts/<session id>/review/state.json` beside the pi session. It belongs to the files on
 disk, not to a branch of the conversation, so `/tree` does not change it.
 
+A `state.json` that can't be read is moved to `state.json.bad`, or `state.json.bad.1` and so on if that exists, and the
+warning says where. These files are never removed or replaced, and stay there on a `/fork`. If the move fails, nothing
+is saved over the old file. An empty review removes its own `state.json`, and the folder only if nothing else is in it.
+
 ## Keep all, Undo all and turning off
 
 - What gets settled is what was pending when the question was asked (`snapshot`), for Keep all without a question when it

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
@@ -87,6 +87,24 @@ async function readSettled(path: string, last?: string[]): Promise<string | null
 	return text;
 }
 
+/** Remove a folder if nothing is in it. */
+function removeEmpty(dir: string): void {
+	try {
+		rmdirSync(dir);
+	} catch (error) {
+		if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code!)) throw error;
+	}
+}
+
+/** Give the saved review in one folder to another, if that has none. What was put aside stays where the user was told. */
+export function moveState(from: string, to: string): void {
+	const [source, target] = [join(from, "state.json"), join(to, "state.json")];
+	if (!existsSync(source) || existsSync(target)) return;
+	mkdirSync(to, { recursive: true, mode: 0o700 });
+	renameSync(source, target);
+	removeEmpty(from);
+}
+
 /** The files under review in a session, and the only code that settles changes on disk. See docs/protocol.md. */
 export class Review {
 	on = false;
@@ -103,6 +121,8 @@ export class Review {
 	/** What could not be read when it was last looked at. */
 	private readonly unreadable = new WeakSet<Rec>();
 	private readonly file: string;
+	/** Why the saved state can't be read, while it is still in the way. */
+	private broken?: string;
 	private readonly changed: () => void;
 	private readonly warn: (message: string) => void;
 
@@ -123,15 +143,49 @@ export class Review {
 			this.notes = saved.notes ?? [];
 			this.sent = saved.sent;
 		} catch (error) {
-			warn(`The saved review can't be read, so it starts empty: ${(error as Error).message}. The old one is in ${this.file}.bad`);
-			renameSync(this.file, `${this.file}.bad`);
+			this.broken = (error as Error).message;
+			try {
+				this.putAside();
+			} catch (error) {
+				warn(`The saved review can't be read, so it starts empty: ${this.broken}. It could not be moved out of the way, so nothing is saved: ${(error as Error).message}`);
+			}
+		}
+	}
+
+	/** Move a state file that can't be read to a name that is not taken, and say where it is. */
+	private putAside(): void {
+		if (this.broken !== undefined && !existsSync(this.file)) this.broken = undefined;
+		if (this.broken === undefined) return;
+		for (let i = 0; ; i++) {
+			const place = `${this.file}.bad${i ? `.${i}` : ""}`;
+			try {
+				// Takes the name, or fails if it exists. Renaming alone would replace what is there.
+				closeSync(openSync(place, "wx", 0o600));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+				throw error;
+			}
+			try {
+				chmodSync(this.file, 0o600);
+				renameSync(this.file, place);
+			} catch (error) {
+				rmSync(place, { force: true });
+				throw error;
+			}
+			this.warn(`The saved review can't be read, so it starts empty: ${this.broken}. The old one is in ${place}`);
+			this.broken = undefined;
+			return;
 		}
 	}
 
 	save(): void {
 		const dir = dirname(this.file);
 		try {
-			if (!this.on && !this.files.size && !this.notes.length && !this.sent && !this.pane) return rmSync(dir, { recursive: true, force: true });
+			this.putAside();
+			if (!this.on && !this.files.size && !this.notes.length && !this.sent && !this.pane) {
+				for (const file of [this.file, `${this.file}.new`]) rmSync(file, { force: true });
+				return removeEmpty(dir);
+			}
 			const files = [...this.files].map(([path, { created, base, last, changes }]) => ({
 				path,
 				created,

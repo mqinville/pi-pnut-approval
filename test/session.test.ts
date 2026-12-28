@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { sha } from "../src/review.ts";
+import { temp, until } from "./helpers.ts";
+
+process.env.PI_CODING_AGENT_DIR = temp();
+const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
+const pi = await import("@earendil-works/pi-coding-agent");
+const { default: extension, panes } = await import("../src/index.ts");
+
+const opened: string[][] = [];
+Object.assign(panes, {
+	unavailable: () => undefined,
+	open: async (command: string[]) => (opened.push(command), { block: "b", layer: "l" }),
+	show: async () => {},
+	hide: async () => {},
+	exists: async () => true,
+});
+
+const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}\n`).join("");
+const edit = (oldText: string, newText: string, path = "a.txt") => fauxToolCall("edit", { path, edits: [{ oldText, newText }] });
+const calls = (...it: any[]) => fauxAssistantMessage(it, { stopReason: "toolUse" });
+
+/** A real pi session with a scripted model, and a stand-in for Neovim. */
+async function setup() {
+	const cwd = temp();
+	const faux = fauxProvider({ provider: "faux" });
+	const statuses: Record<string, string | undefined> = {};
+	const said: string[] = [];
+	const answers: string[] = [];
+	const loader = new pi.DefaultResourceLoader({
+		cwd,
+		agentDir: cwd,
+		noExtensions: true,
+		extensionFactories: [extension, (api) => void api.registerProvider(faux.provider as any)],
+	});
+	await loader.reload();
+	const { session } = await pi.createAgentSession({
+		cwd,
+		agentDir: cwd,
+		model: faux.getModel() as any,
+		modelRuntime: await pi.ModelRuntime.create({ authPath: join(cwd, "auth.json"), modelsPath: join(cwd, "models.json") }),
+		resourceLoader: loader,
+		sessionManager: pi.SessionManager.create(cwd, join(cwd, "sessions")),
+		settingsManager: pi.SettingsManager.inMemory({ compaction: { enabled: false } }),
+	});
+	const ui: any = {
+		notify: (text: string) => said.push(text),
+		setStatus: (key: string, text?: string) => (statuses[key] = text),
+		select: async () => answers.shift(),
+	};
+	await session.bindExtensions({ uiContext: new Proxy(ui, { get: (it, key) => it[key] ?? (() => {}) }), mode: "tui" } as any);
+	const file = join(cwd, "a.txt");
+	const socketPath = join(tmpdir(), `pnut-${process.pid}-${createHash("sha256").update(session.sessionId).digest("hex").slice(0, 8)}.sock`);
+	let id = 0;
+	const ask = (message: object) =>
+		new Promise<any>((done, fail) => {
+			const socket = connect(socketPath, () => socket.write(`${JSON.stringify({ ...message, id: ++id })}\n`));
+			let rest = "";
+			socket.on("error", fail).on("data", (data) => {
+				rest += data;
+				for (const line of rest.split("\n").slice(0, -1)) {
+					const reply = JSON.parse(line);
+					if (reply.id === id) socket.end(), done(reply);
+				}
+			});
+		});
+	return {
+		cwd,
+		session,
+		faux,
+		file,
+		said,
+		answers,
+		ask,
+		status: () => statuses.review,
+		get: () => readFileSync(file, "utf8"),
+		put: (text: string) => writeFileSync(file, text),
+		act: async (action: string, more: object = {}) => {
+			const { token } = await ask({ t: "view", path: file, disk: sha(readFileSync(file, "utf8")) });
+			return ask({ t: "act", path: file, token, action, scope: "change", change: 0, ...more });
+		},
+		/** What a request to the model contained. */
+		text: (context: any) => context.messages.map((it: any) => (typeof it.content === "string" ? it.content : it.content.map((part: any) => part.text ?? "").join(""))),
+	};
+}
+
+test("off by default; /review turns it on and off", async () => {
+	const t = await setup();
+	t.put(lines(1, 9));
+	t.faux.setResponses([calls(edit("line 1\n", "one\n")), fauxAssistantMessage("ok"), calls(edit("line 2\n", "two\n"), edit("line 8\n", "eight\n")), fauxAssistantMessage("ok")]);
+	const prompt = t.session.systemPrompt;
+	await t.session.prompt("go");
+	assert.equal(t.status(), undefined);
+	await t.session.prompt("/review");
+	assert.equal(t.status(), "review: on");
+	assert.equal(opened.length, 0);
+	await t.session.prompt("go");
+	assert.equal(t.status(), "review: 2 changes in 1 file");
+	assert.equal(t.session.systemPrompt, prompt, "the model sees the same tools");
+	await until("the pane starts by itself", () => opened.length === 1);
+
+	t.answers.push("Cancel");
+	await t.session.prompt("/review");
+	assert.equal(t.status(), "review: 2 changes in 1 file");
+	t.answers.push("Reject all");
+	await t.session.prompt("/review");
+	assert.equal(t.get(), lines(1, 9).replace("line 1\n", "one\n"));
+	assert.equal(t.status(), undefined);
+	t.session.dispose();
+});
+
+test("while the agent works, it hears about a rejection with its next request", async () => {
+	const t = await setup();
+	t.put(lines(1, 9));
+	await t.session.prompt("/review");
+	const seen: string[][] = [];
+	t.faux.setResponses([
+		calls(edit("line 3\n", "three\n")),
+		async (context) => {
+			seen.push(t.text(context));
+			// Rejected while the model is answering.
+			assert.ok((await t.act("reject", { comment: "Not this one." })).ok);
+			return calls(edit("line 7\n", "seven\n"));
+		},
+		(context) => (seen.push(t.text(context)), fauxAssistantMessage("ok")),
+	]);
+	await t.session.prompt("go");
+	assert.equal(t.faux.state.callCount, 3);
+	assert.doesNotMatch(seen[0].join(), /rejected/);
+	assert.match(seen[1].at(-1)!, /rejected the following changes[^]*a\.txt, line 3[^]*Not this one\./);
+	assert.equal(t.get(), lines(1, 9).replace("line 7\n", "seven\n"));
+	t.session.dispose();
+});
+
+test("a rejection during the last answer, or while idle, waits for the next message and starts nothing", async () => {
+	const t = await setup();
+	t.put(lines(1, 9));
+	await t.session.prompt("/review");
+	const seen: string[][] = [];
+	t.faux.setResponses([
+		calls(edit("line 3\n", "three\n"), edit("line 7\n", "seven\n")),
+		async () => (await t.act("reject"), fauxAssistantMessage("done")),
+		(context) => (seen.push(t.text(context)), fauxAssistantMessage("ok")),
+		(context) => (seen.push(t.text(context)), fauxAssistantMessage("ok")),
+	]);
+	await t.session.prompt("go");
+	await t.act("reject");
+	await new Promise((done) => setTimeout(done, 200));
+	assert.equal(t.faux.state.callCount, 2);
+	assert.ok(t.session.isIdle);
+	await t.session.prompt("next");
+	assert.match(seen[0].at(-1)!, /line 3[^]*line 7/);
+	assert.ok(seen[0].includes("next"));
+	await t.session.prompt("more");
+	assert.equal(seen[1].filter((it) => it.includes("rejected the following")).length, 1, "told once");
+	t.session.dispose();
+});
+
+test("review, notes and mode survive /reload", async () => {
+	const t = await setup();
+	t.put(lines(1, 9));
+	await t.session.prompt("/review");
+	t.faux.setResponses([
+		calls(edit("line 3\n", "three\n"), edit("line 7\n", "seven\n")),
+		fauxAssistantMessage("done"),
+		calls(edit("line 5\n", "five\n")),
+		(context) => {
+			assert.match(t.text(context).join(), /rejected the following/);
+			return fauxAssistantMessage("ok");
+		},
+	]);
+	await t.session.prompt("go");
+	await t.act("reject");
+	await t.session.reload();
+	assert.equal(t.status(), "review: 1 change in 1 file");
+	await t.session.prompt("next");
+	assert.equal(t.status(), "review: 2 changes in 1 file");
+	await t.act("reject", { scope: "file" });
+	assert.equal(t.get(), lines(1, 9));
+	assert.equal(t.status(), "review: on");
+	t.session.dispose();
+});
+
+test("parallel calls that create, rewrite and edit one file are one reviewed file", async () => {
+	const t = await setup();
+	await t.session.prompt("/review");
+	t.faux.setResponses([
+		calls(fauxToolCall("write", { path: "a.txt", content: "one\ntwo\n" }), edit("two\n", "three\n"), fauxToolCall("write", { path: "sub/b.txt", content: "b\n" })),
+		fauxAssistantMessage("done"),
+	]);
+	await t.session.prompt("go");
+	assert.equal(t.status(), "review: 2 changes in 2 files");
+	assert.equal(t.get(), "one\nthree\n");
+	assert.equal((await t.act("reject")).missing, true);
+	assert.ok(!existsSync(t.file));
+	t.session.dispose();
+});

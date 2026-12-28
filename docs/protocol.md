@@ -70,3 +70,20 @@ change also saves the buffer, without running format-on-save.
 When the file changes on disk while the buffer has unsaved changes, Neovim reloads it and puts the unsaved changes back
 with a three-way merge. Where the two overlap, the buffer keeps your text, still unsaved, and you get a warning. Undo
 then goes back to the reloaded file at most, so it never takes back an edit of the agent.
+
+### Unsaved changes from before the review
+
+A file can be open in the pane, with unsaved changes, before the agent first touches it. By the time its review starts,
+the file on disk may contain edits of the agent, so neither the buffer nor the disk says what the unsaved changes are
+based on. Neovim therefore remembers the text of every buffer when it reads or writes the file, until the buffer is
+unloaded or its review starts. That text is the base of the merge, and `disk` in the first `view` is its hash. This is a
+second copy of each open file in memory; files over 10 MB are not remembered.
+
+- Writing a copy (`:w other`), or a read or write event that a plugin repeats, does not count: the buffer is still
+  modified. A buffer that becomes unmodified without a write event is compared with its file first.
+- An unmodified buffer is its own base, as before.
+- If the base of a modified buffer is not known, for example because it was modified before the pane's script ran,
+  nothing is guessed. The buffer is not reloaded or reviewed, no `view` is sent, and a message says how to go on: keep a
+  copy with `:w <other file>`, load the file with `:e!`, open the review again.
+- While the review itself goes to such a buffer, Neovim's question about the changed file (W12) is held back, because
+  the merge or the message above answers it. Anywhere else Neovim still asks.

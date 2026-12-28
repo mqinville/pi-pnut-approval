@@ -13,6 +13,12 @@ local STALE = "The file changed since it was shown, so nothing was done. Look ag
 M.files = {}
 -- Per buffer: path, disk (the content the buffer is based on), and what is drawn: token, changes, tick.
 M.bufs = {}
+-- What the file of a buffer that is not reviewed yet contained when Neovim last read or wrote it. If the buffer has
+-- unsaved changes by the time its review starts, nothing else can tell those from an edit of the agent.
+local baselines = {}
+local BASELINE_MAX = 10 * 1024 * 1024
+-- Buffers that can't be shown, because they have unsaved changes and no baseline: the path of their file.
+local blocked = {}
 
 local function notify(message, level)
   vim.notify(message, vim.log.levels[level or "INFO"], { title = "Review" })
@@ -345,8 +351,39 @@ function M.refresh(buf, done)
   end)
 end
 
+--- Remember what is in a buffer as its baseline, if that is what is in its file.
+local function remember(buf, event, file)
+  if M.bufs[buf] or not api.nvim_buf_is_loaded(buf) or vim.bo[buf].buftype ~= "" then return end
+  -- Writing a copy, or an event that a plugin repeats, does not make unsaved changes the baseline.
+  if vim.bo[buf].modified then return end
+  local name = api.nvim_buf_get_name(buf)
+  if name == "" or (event == "BufWritePost" and file ~= name) then return end
+  if api.nvim_buf_get_offset(buf, api.nvim_buf_line_count(buf)) > BASELINE_MAX then
+    baselines[buf] = nil
+    return
+  end
+  local text = serialize(buf)
+  if text == baselines[buf] then return end
+  if event == "BufModifiedSet" then
+    -- Saved without events, or only marked as unmodified: the file tells.
+    local handle = io.open(name, "rb")
+    local disk = handle and handle:read("*a")
+    if handle then handle:close() end
+    if disk ~= text then return end
+  end
+  baselines[buf] = text
+end
+
+--- Start the review of a buffer. Returns false if its unsaved changes can't be told from edits of the agent.
 local function watch(buf, path)
-  M.bufs[buf] = { path = path, disk = serialize(buf), changes = {} }
+  -- Neovim itself counts an unmodified buffer as equal to its file.
+  local disk = vim.bo[buf].modified and baselines[buf] or not vim.bo[buf].modified and serialize(buf)
+  if not disk then
+    blocked[buf] = path
+    return false
+  end
+  M.bufs[buf] = { path = path, disk = disk, changes = {} }
+  baselines[buf], blocked[buf] = nil, nil
   -- Every reload goes through sync().
   vim.bo[buf].autoread = false
   local timer = uv.new_timer()
@@ -355,7 +392,8 @@ local function watch(buf, path)
     timer:start(80, 0, vim.schedule_wrap(function() M.refresh(buf) end))
   end)
   on({ "BufReadPost", "BufWritePost" }, function()
-    M.bufs[buf].disk = serialize(buf)
+    -- Still modified after writing a copy, for example.
+    if not vim.bo[buf].modified then M.bufs[buf].disk = serialize(buf) end
     if not M.bufs[buf].syncing then M.refresh(buf) end
   end)
   on("BufEnter", function() M.refresh(buf) end)
@@ -365,15 +403,46 @@ local function watch(buf, path)
     vim.schedule(function() M.refresh(buf) end)
   end)
   on({ "BufDelete", "BufWipeout" }, function() forget(buf) end)
+  return true
+end
+
+--- The loaded buffer of a file, also if it was opened through a link.
+local function loaded_buffer(path)
+  local linked
+  for _, buf in ipairs(api.nvim_list_bufs()) do
+    local name = api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" and api.nvim_buf_get_name(buf) or ""
+    if name == path then return buf end
+    if name ~= "" and uv.fs_realpath(name) == path then linked = linked or buf end
+  end
+  return linked
+end
+
+--- Go to the buffer of a file. If it is loaded it is not read again: the review does that, and keeps unsaved changes.
+local function enter(path)
+  local buf = loaded_buffer(path)
+  if not buf then return vim.cmd("edit " .. vim.fn.fnameescape(path)) end
+  if buf == api.nvim_get_current_buf() then return end
+  -- Neovim would ask here what to do about the changed file, before the review can take care of it.
+  local quiet = not M.bufs[buf] and api.nvim_create_autocmd("FileChangedShell", { group = group, buffer = buf, callback = function() vim.v.fcs_choice = "" end })
+  local ok, err = pcall(vim.cmd, "buffer " .. buf)
+  if quiet then api.nvim_del_autocmd(quiet) end
+  if not ok then error(err, 0) end
+end
+
+local function explain(path)
+  notify(
+    ("%s has unsaved changes from before its review, and what they are based on is not known. Nothing was changed. To review the file, keep a copy with :w <other file>, load the file with :e!, and open the review again."):format(path),
+    "WARN"
+  )
 end
 
 --- Show a file at one of its changes; a negative index counts from the end.
 function M.open_file(file, index)
   if not file then return notify("Nothing left to review.") end
   if vim.fn.mode() ~= "n" then vim.cmd("stopinsert") end
-  if api.nvim_buf_get_name(0) ~= file.path then vim.cmd("edit " .. vim.fn.fnameescape(file.path)) end
+  enter(file.path)
   local buf = api.nvim_get_current_buf()
-  if not M.bufs[buf] then watch(buf, file.path) end
+  if not M.bufs[buf] and not watch(buf, file.path) then return explain(file.path) end
   M.refresh(buf, function()
     if api.nvim_get_current_buf() ~= buf then return end
     local count = #M.bufs[buf].changes
@@ -402,7 +471,7 @@ function M.move(step)
     if not inside and ((step > 0 and row > line) or (step < 0 and row < line)) then return go(buf, i) end
   end
   if #M.files == 0 then return notify("Nothing left to review.") end
-  local at = st and file_index(st.path) or (step > 0 and 0 or 1)
+  local at = file_index(st and st.path or blocked[buf]) or (step > 0 and 0 or 1)
   M.open_file(M.files[(at - 1 + step) % #M.files + 1], step > 0 and 1 or -1)
 end
 
@@ -411,6 +480,7 @@ local comment_draft = ""
 function M.act(action, scope, comment, shown)
   local buf = api.nvim_get_current_buf()
   local st = M.bufs[buf]
+  if not st and blocked[buf] then return explain(blocked[buf]) end
   if not st or #st.changes == 0 then return notify("No pending change in this file.", "WARN") end
   if st.acting then return end
   if not pipe then return notify(ALONE, "WARN") end
@@ -495,6 +565,18 @@ end
 
 highlights()
 api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlights })
+
+api.nvim_create_autocmd({ "BufReadPost", "BufNewFile", "BufWritePost", "BufModifiedSet" }, {
+  group = group,
+  callback = function(ev) remember(ev.buf, ev.event, ev.match) end,
+})
+-- Read again, or another file from now on.
+api.nvim_create_autocmd({ "BufUnload", "BufFilePost" }, {
+  group = group,
+  callback = function(ev) baselines[ev.buf], blocked[ev.buf] = nil, nil end,
+})
+-- What the user's config has opened already.
+for _, buf in ipairs(api.nvim_list_bufs()) do remember(buf) end
 
 local function map(lhs, desc, callback) vim.keymap.set("n", lhs, callback, { desc = desc }) end
 map("]r", "Next change", function() M.move(1) end)

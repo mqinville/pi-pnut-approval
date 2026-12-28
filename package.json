@@ -5,6 +5,10 @@
   "license": "MIT",
   "type": "module",
   "keywords": ["pi-package", "pi", "pi-extension", "review", "diff", "neovim", "rex"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mqinville/pi-pnut-approval.git"
+  },
   "files": ["src", "nvim", "docs", "README.md", "LICENSE"],
   "pi": {
     "extensions": ["./src/index.ts"]

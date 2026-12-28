@@ -20,10 +20,14 @@ export interface ViewChange {
 	/** Rejecting leaves the lines as they are, because the user had the last word. */
 	keeps?: true;
 }
+/** Whether the pane has unsaved text of a file, as far as it can be known. */
+export type Unsaved = "none" | "some" | "unknown";
 export interface View {
 	token: string;
 	changes: ViewChange[];
 	created: boolean;
+	/** How many changes there are on disk, without the unsaved text. */
+	onDisk?: number;
 	/** The disk content, if it is not what the buffer is based on. */
 	disk?: string;
 	missing?: boolean;
@@ -317,23 +321,23 @@ export class Review {
 	}
 
 	/** What the pane shows for a file, with the buffer's unsaved text if there is any. */
-	private async see(path: string, text?: string): Promise<{ disk: string | null; rec?: Rec; token: string }> {
+	private async see(path: string, text?: string): Promise<{ disk: string | null; rec?: Rec; onDisk: number; token: string }> {
 		const { disk, rec } = await this.look(path);
 		const seen = rec && disk !== null && text !== undefined ? fold(rec, split(text)) : rec;
-		return { disk, rec: seen, token: sha(JSON.stringify([seen?.created, seen?.base, seen?.changes, disk, text])) };
+		return { disk, rec: seen, onDisk: rec?.changes.length ?? 0, token: sha(JSON.stringify([seen?.created, seen?.base, seen?.changes, disk, text])) };
 	}
 
 	view(path: string, basedOn: string | undefined, text?: string): Promise<View> {
 		return this.track(withFileMutationQueue(path, async () => {
 			try {
-				const { disk, rec, token } = await this.see(path, text);
+				const { disk, rec, onDisk, token } = await this.see(path, text);
 				if (disk === null) return { token, changes: [], created: false, missing: true };
 				const changes = (rec?.changes ?? []).map((it): ViewChange => {
 					const old = restored(rec!, it);
 					const keeps = it.mine && same(old, rec!.last.slice(it.c, it.d));
 					return { start: it.c, count: it.d - it.c, old: old.join(""), mine: !!it.mine, ...(keeps && { keeps }) };
 				});
-				return { token, changes, created: !!rec?.created, ...(sha(disk) !== basedOn && { disk }) };
+				return { token, changes, created: !!rec?.created, onDisk, ...(sha(disk) !== basedOn && { disk }) };
 			} catch (error) {
 				return { token: "", changes: [], created: false, error: (error as Error).message };
 			}
@@ -411,15 +415,25 @@ export class Review {
 
 	/**
 	 * Settle everything that is pending, or only what was in `shown`: files that changed since then are left alone.
-	 * Returns the files where text of the user was kept, those that changed, and those that failed.
+	 * `check` is asked right before a file is read for the last time, while nothing else can write it. Files with unsaved
+	 * text, or where that is unknown, are left alone too.
+	 * Returns the files where text of the user was kept, those that changed, those that were left alone, and those that failed.
 	 */
-	async settleAll(action: Action, shown?: Map<string, Rec>): Promise<{ kept: string[]; changed: string[]; failed: string[] }> {
+	async settleAll(
+		action: Action,
+		shown?: Map<string, Rec>,
+		check?: (path: string) => Promise<Unsaved>,
+	): Promise<{ kept: string[]; changed: string[]; unsaved: string[]; unknown: string[]; failed: string[] }> {
 		const kept: string[] = [];
 		const changed: string[] = [];
+		const unsaved: string[] = [];
+		const unknown: string[] = [];
 		const failed: string[] = [];
 		for (const path of [...(shown ?? this.files).keys()]) {
 			await withFileMutationQueue(path, async () => {
 				try {
+					const text = check && this.files.has(path) ? await check(path) : "none";
+					if (text !== "none") return void (text === "some" ? unsaved : unknown).push(path);
 					const { disk, rec } = await this.look(path);
 					if (!rec) return;
 					// Every edit makes a new record.
@@ -436,7 +450,7 @@ export class Review {
 		}
 		this.save();
 		this.changed();
-		return { kept, changed, failed };
+		return { kept, changed, unsaved, unknown, failed };
 	}
 
 	/** The message that tells the agent about rejections, if there are any. `delivered` looks for an earlier one. */

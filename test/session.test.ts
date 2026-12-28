@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { connect } from "node:net";
+import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type MockTracker, test } from "node:test";
+import { after, type MockTracker, test } from "node:test";
 import { Review, sha } from "../src/review.ts";
-import { deferred, temp, turn, until } from "./helpers.ts";
+import { deferred, nvim, remote, temp, turn, until } from "./helpers.ts";
 
 process.env.PI_CODING_AGENT_DIR = temp();
 const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
@@ -14,13 +15,81 @@ const { visibleWidth } = await import("@earendil-works/pi-tui");
 const pi = await import("@earendil-works/pi-coding-agent");
 const { default: extension, panes } = await import("../src/index.ts");
 
-const opened: string[][] = [];
+/** Stands in for Neovim: reconnects, and says that nothing is unsaved, unless a test wants something else. */
+class Pane {
+	readonly block = `b${opened.length}`;
+	readonly layer = `l${opened.length}`;
+	readonly got: any[] = [];
+	alive = true;
+	shown = 0;
+	/** Files with unsaved text. */
+	unsaved: string[] = [];
+	answer = (check: number, path?: string): object | undefined => ({ t: "checked", check, dirty: path ? this.unsaved.includes(path) : this.unsaved.length > 0 });
+	socket?: Socket;
+	readonly path: string;
+
+	constructor(path: string) {
+		this.path = path;
+		this.connect();
+	}
+
+	connect(): void {
+		if (!this.alive) return;
+		let rest = "";
+		const socket = connect(this.path);
+		socket.on("error", () => {});
+		socket.on("connect", () => (this.socket = socket));
+		socket.on("close", () => {
+			this.socket = undefined;
+			setTimeout(() => this.connect(), 20);
+		});
+		socket.on("data", (data) => {
+			const lines = (rest + data).split("\n");
+			rest = lines.pop()!;
+			for (const line of lines) this.receive(JSON.parse(line));
+		});
+	}
+
+	receive(message: any): void {
+		this.got.push(message);
+		if (message.t === "check") this.send(this.answer(message.check, message.path));
+		if (message.t !== "close") return;
+		if (this.unsaved.length) this.send({ t: "dirty" });
+		else this.quit();
+	}
+
+	send(message?: object): void {
+		if (message) this.socket?.write(`${JSON.stringify(message)}\n`);
+	}
+
+	quit(): void {
+		this.alive = false;
+		this.socket?.destroy();
+	}
+}
+
+const opened: Pane[] = [];
+const running: (() => void)[] = [];
+after(() => {
+	for (const pane of opened) pane.quit();
+	for (const stop of running) stop();
+});
+/** A test can have the real one instead. */
+let start = (command: string[], env: Record<string, string>) => {
+	assert.match(command.join(" "), /PNUT_REVIEW_LUA/);
+	return new Pane(env.PNUT_REVIEW_SOCKET);
+};
+const shown = (layer: string) => opened.filter((it) => it.layer === layer).forEach((it) => it.shown++);
 Object.assign(panes, {
 	unavailable: () => undefined,
-	open: async (command: string[]) => (opened.push(command), { block: "b", layer: "l" }),
-	show: async () => {},
+	open: async (command: string[], _cwd: string, env: Record<string, string>) => {
+		const pane = start(command, env);
+		opened.push(pane);
+		return { block: pane.block, layer: pane.layer };
+	},
+	show: async (layer: string) => shown(layer),
 	hide: async () => {},
-	exists: async () => true,
+	exists: async (block: string) => opened.some((it) => it.block === block && it.alive),
 });
 
 const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}\n`).join("");
@@ -79,6 +148,13 @@ async function setup(more: object = {}) {
 			return typeof answer === "function" ? answer() : answer;
 		},
 	};
+	const dispose = session.dispose.bind(session);
+	session.dispose = () => {
+		// As pi does it: otherwise the extension goes on without its session.
+		void session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+		for (const pane of opened) if (pane.path === socketPath) pane.quit();
+		dispose();
+	};
 	await session.bindExtensions({ uiContext: new Proxy(ui, { get: (it, key) => it[key] ?? (() => {}) }), mode: "tui" } as any);
 	const file = join(cwd, "a.txt");
 	const socketPath = join(tmpdir(), `pnut-${process.pid}-${createHash("sha256").update(session.sessionId).digest("hex").slice(0, 8)}.sock`);
@@ -91,7 +167,8 @@ async function setup(more: object = {}) {
 				rest += data;
 				for (const line of rest.split("\n").slice(0, -1)) {
 					const reply = JSON.parse(line);
-					if (reply.id === id) socket.end(), done(reply);
+					// Closed first: pi asks every client that is connected.
+					if (reply.id === id) socket.on("close", () => done(reply)).end();
 				}
 			});
 		});
@@ -106,6 +183,11 @@ async function setup(more: object = {}) {
 		ask,
 		socketPath,
 		shutdown,
+		/** The pane of this session, once it has connected. */
+		pane: async () => {
+			await until("the pane connects", () => opened.at(-1)?.path === socketPath && opened.at(-1)!.socket);
+			return opened.at(-1)!;
+		},
 		status: () => statuses.review,
 		box: (width = 60): string[] => box?.render(width) ?? [],
 		click: (y: number, x = 5) => box.handleMouse({ type: "click", button: "left", y, x }),
@@ -286,11 +368,9 @@ test("the box above the input lists files with the lines added and removed", asy
 	for (const width of [24, 33, 60, 200]) for (const line of t.box(width)) assert.equal(visibleWidth(line), width);
 
 	// A click opens the review at that file, once Neovim is there.
-	const got: any[] = [];
 	t.click(2);
-	const socket = connect(t.socketPath, () => {}).on("data", (data) => got.push(...String(data).trim().split("\n").map((line) => JSON.parse(line))));
+	const { got } = await t.pane();
 	await until("open", () => got.some((it) => it.t === "open" && it.path === join(t.cwd, "src/b.txt")));
-	socket.end();
 
 	await t.act("reject", { scope: "file" });
 	assert.equal(t.box().length, 3);
@@ -672,4 +752,305 @@ test("turning off: a file that was missing and is back is still pending", async 
 	await t.act("reject");
 	assert.equal(t.get(), "other\n");
 	t.session.dispose();
+});
+
+/** a.txt is changed and b.txt is new, both by the agent. */
+async function two() {
+	const t = await setup();
+	t.put(lines(1, 9));
+	await t.session.prompt("/review");
+	await agent(t, edit("line 3\n", "three\n"), write("b.txt", "b\n"));
+	return { ...t, pane: await t.pane(), b: join(t.cwd, "b.txt") };
+}
+const rejects: Record<string, (t: Setup) => Promise<unknown>> = {
+	"/review undo": (t) => (t.answers.push(true), t.session.prompt("/review undo")),
+	"Undo all": async (t) => {
+		const before = t.said.length;
+		t.answers.push(true);
+		t.press("Undo all");
+		await until("an outcome", () => t.said.length > before + 1);
+	},
+	"/review, Undo all": (t) => (t.answers.push("Undo all"), t.session.prompt("/review")),
+};
+const open = (t: Setup) => t.session.extensionRunner.getShortcuts({} as any).get("ctrl+alt+r" as any)!.handler(t.session.extensionRunner.createContext());
+
+for (const [name, reject] of Object.entries(rejects)) {
+	test(`${name}: a file with unsaved text in the pane stays pending, others are settled`, async () => {
+		for (const dirty of ["a.txt", "b.txt"]) {
+			const t = await two();
+			t.pane.unsaved = [join(t.cwd, dirty)];
+			await reject(t);
+			assert.equal(read(t, "b.txt"), dirty === "b.txt" ? "b\n" : undefined);
+			assert.equal(t.get(), dirty === "a.txt" ? lines(1, 9).replace("line 3", "three") : lines(1, 9));
+			assert.equal(t.status(), "review: 1 change in 1 file");
+			const said = t.said.find((it) => /unsaved edits/i.test(it))!;
+			assert.match(said, new RegExp(dirty.replace(".", "\\.")));
+			assert.match(said, /ctrl\+alt\+r/);
+			assert.doesNotMatch(t.said.join(), /Review is off/);
+
+			t.pane.unsaved = [];
+			await reject(t);
+			assert.equal(read(t, "b.txt"), undefined);
+			assert.equal(t.get(), lines(1, 9));
+			t.session.dispose();
+		}
+	});
+}
+
+test("undoing deletes nothing if the pane does not say that it is safe, and does not wait for each file", async () => {
+	const cases: [string, (pane: Pane) => void][] = [
+		["an older pane, which does not know the question", (pane) => (pane.answer = () => undefined)],
+		["a wrong answer", (pane) => (pane.answer = (check) => ({ t: "checked", check, dirty: "no" }))],
+		["the answer to something else", (pane) => (pane.answer = (check) => ({ t: "checked", check: check + 1, dirty: false }))],
+		["it disconnects", (pane) => (pane.answer = () => void pane.socket!.destroy())],
+		["it is there, but not connected", (pane) => ((pane.connect = () => {}), pane.socket!.destroy())],
+	];
+	for (const [name, change] of cases) {
+		const t = await two();
+		await agent(t, ...Array.from({ length: 8 }, (_, i) => write(`more${i}.txt`, "x\n")));
+		change(t.pane);
+		await new Promise((done) => setTimeout(done, 30));
+		const begin = Date.now();
+		await rejects["/review undo"](t);
+		assert.ok(Date.now() - begin < 3500, name);
+		assert.equal(t.get(), lines(1, 9).replace("line 3", "three"), name);
+		assert.equal(read(t, "b.txt"), "b\n", name);
+		assert.equal(t.status(), "review: 10 changes in 10 files", name);
+		assert.match(t.said.at(-1)!, /could not be checked/, name);
+		// Keeping writes nothing, so it needs no answer.
+		await t.session.prompt("/review keep");
+		assert.equal(t.status(), "review: on", name);
+		t.session.dispose();
+	}
+});
+
+test("undoing without a pane: fine if Rex says that it is gone, not if Rex can't say", async () => {
+	const t = await two();
+	t.pane.quit();
+	const { exists } = panes;
+	panes.exists = async () => {
+		throw new Error("connection refused");
+	};
+	const count = opened.length;
+	try {
+		await rejects["/review undo"](t);
+		assert.equal(read(t, "b.txt"), "b\n");
+		assert.match(t.said.at(-1)!, /could not be checked/);
+		await open(t);
+		assert.match(t.said.at(-1)!, /connection refused/);
+		assert.equal(opened.length, count, "no second pane beside one that may be there");
+	} finally {
+		panes.exists = exists;
+	}
+	await rejects["/review undo"](t);
+	assert.equal(read(t, "b.txt"), undefined);
+	assert.equal(t.get(), lines(1, 9));
+	t.session.dispose();
+});
+
+test("text typed while the question is open protects the file, and so does an edit on disk", async () => {
+	const t = await two();
+	t.answers.push(() => ((t.pane.unsaved = [t.b]), t.put(t.get().replace("line 9", "mine")), true));
+	await t.session.prompt("/review undo");
+	assert.equal(read(t, "b.txt"), "b\n");
+	assert.match(t.get(), /three[^]*mine/);
+	assert.match(t.said.at(-1)!, /Changed in the meantime[^\n]*a\.txt/);
+	assert.match(t.said.at(-1)!, /unsaved edits[^\n]*b\.txt/i);
+	t.session.dispose();
+});
+
+test("right after a reload the pane is asked once it is back", async () => {
+	const t = await two();
+	t.pane.unsaved = [t.b];
+	await t.session.reload();
+	await rejects["/review undo"](t);
+	assert.equal(read(t, "b.txt"), "b\n");
+	assert.equal(t.get(), lines(1, 9));
+	assert.match(t.said.at(-1)!, /unsaved edits/i);
+	t.session.dispose();
+});
+
+test("with nothing pending the shortcut goes to unsaved text, and opens no pane without any", async () => {
+	const t = await setup();
+	await t.session.prompt("/review");
+	const count = opened.length;
+	await open(t);
+	assert.match(t.said.at(-1)!, /Nothing to review/);
+	assert.equal(opened.length, count);
+
+	await agent(t, write("b.txt", "b\n"));
+	const pane = await t.pane();
+	await t.session.prompt("/review keep");
+	await open(t);
+	assert.match(t.said.at(-1)!, /Nothing to review/);
+	assert.equal(pane.shown, 0, "not an empty one either");
+
+	pane.unsaved = [join(t.cwd, "other.txt")];
+	await t.session.reload();
+	await open(t);
+	assert.equal(pane.shown, 1);
+	await until("it goes there", () => pane.got.some((it) => it.t === "open" && it.draft));
+	// It may have some if it does not say.
+	pane.answer = () => undefined;
+	await open(t);
+	assert.equal(pane.shown, 2);
+	pane.quit();
+	await open(t);
+	assert.match(t.said.at(-1)!, /Nothing to review/);
+	assert.equal(opened.length, count + 1);
+	t.session.dispose();
+});
+
+test("unsaved text can still be reached after review went off, after a reload and after pi restarted", async () => {
+	const t = await two();
+	const { pane } = t;
+	pane.unsaved = [join(t.cwd, "other.txt")];
+	pane.send({ t: "drafts", files: [{ path: pane.unsaved[0] }] });
+	t.answers.push("Keep all");
+	await t.session.prompt("/review");
+	assert.ok(t.said.includes("Review is off."));
+	assert.match(t.said.join("\n"), /unsaved changes, so it stays open/);
+	assert.equal(t.status(), "review: off, unsaved text in the pane");
+	const reach = async (what: string) => {
+		const before = pane.shown;
+		await open(t);
+		assert.equal(pane.shown, before + 1, what);
+	};
+	await reach("off");
+	await t.session.reload();
+	await reach("reloaded");
+
+	// What a new pi does: it has another path of its own, and nobody listens at the old one.
+	const state = join(t.cwd, "sessions", "artifacts", t.session.sessionId, "review", "state.json");
+	const other = join(tmpdir(), `pnut-1-${"0".repeat(8)}.sock`);
+	await t.session.reload({
+		beforeSessionStart: async () => {
+			const saved = JSON.parse(readFileSync(state, "utf8"));
+			writeFileSync(state, JSON.stringify({ ...saved, pane: { ...saved.pane, socket: other } }));
+			Object.assign(pane, { path: other });
+		},
+	});
+	await until("it reconnects", () => pane.socket);
+	await reach("restarted");
+
+	// Minimized after the text was saved: nothing is left to come back to.
+	pane.unsaved = [];
+	pane.send({ t: "hide" });
+	await until("closed", () => !pane.alive);
+	await until("cleaned up", () => !existsSync(state));
+	assert.equal(t.status(), undefined);
+	const count = opened.length;
+	await open(t);
+	assert.match(t.said.at(-1)!, /Review is off/);
+	assert.equal(opened.length, count);
+	t.session.dispose();
+});
+
+test("turning off while the pane is still starting closes it, or keeps it if it does not answer", async () => {
+	for (const answers of [true, false]) {
+		const t = await setup();
+		const state = join(t.cwd, "sessions", "artifacts", t.session.sessionId, "review", "state.json");
+		const usual = panes.open;
+		const launch = deferred();
+		panes.open = async (...args) => (await launch.promise, usual(...args));
+		const count = opened.length;
+		try {
+			await t.session.prompt("/review");
+			await agent(t, write("b.txt", "b\n"));
+			t.answers.push("Keep all");
+			const off = t.session.prompt("/review");
+			await until("settled", () => t.status() !== "review: 1 change in 1 file");
+			assert.equal(opened.length, count);
+			const { connect } = Pane.prototype;
+			if (!answers) Pane.prototype.connect = () => {};
+			launch.done();
+			await off;
+			Pane.prototype.connect = connect;
+		} finally {
+			panes.open = usual;
+		}
+		assert.equal(opened.length, count + 1);
+		const pane = opened.at(-1)!;
+		assert.equal(t.said.at(-1), "Review is off.");
+		assert.equal(pane.alive, !answers);
+		if (answers) assert.ok(!existsSync(state));
+		else assert.equal(JSON.parse(readFileSync(state, "utf8")).pane.block, pane.block, "not forgotten");
+		t.session.dispose();
+	}
+});
+
+test("a pane that was kept for its unsaved text is used again when review goes on", async () => {
+	const t = await two();
+	t.pane.unsaved = [join(t.cwd, "other.txt")];
+	t.answers.push("Keep all");
+	await t.session.prompt("/review");
+	await t.session.reload();
+	const count = opened.length;
+	await t.session.prompt("/review");
+	await agent(t, write("c.txt", "c\n"));
+	await open(t);
+	await until("opened there", () => t.pane.got.some((it) => it.t === "open" && !it.draft));
+	assert.equal(opened.length, count);
+	t.session.dispose();
+});
+
+test("the box says which file is reverted in the pane but not on disk", async () => {
+	const t = await two();
+	const row = (name: string) => t.box(90).find((it) => it.includes(name))!;
+	assert.doesNotMatch(row("a.txt"), /reverted/);
+	t.pane.send({ t: "drafts", files: [{ path: t.file, reverted: true }] });
+	await until("told", () => /reverted in buffer, not saved/.test(row("a.txt")));
+	assert.match(row("a.txt"), /1 change/, "it is still pending");
+	assert.doesNotMatch(row("b.txt"), /reverted/);
+	assert.equal(t.status(), "review: 2 changes in 2 files");
+	for (const width of [24, 33, 60, 200]) {
+		for (const line of t.box(width)) assert.equal(visibleWidth(line), width);
+		if (width > 24) assert.ok(t.box(width).some((it) => it.includes("a.txt")), "the name is not what gives way");
+	}
+	// Display only: what the pane told is no permission, and no obstacle.
+	await rejects["/review undo"](t);
+	assert.equal(t.get(), lines(1, 9));
+	t.session.dispose();
+});
+
+test("with the real Neovim: a draft in a hidden new file survives Undo all, and can be saved after it", async () => {
+	const address = join(temp(), "n");
+	const usual = start;
+	start = (command, env) => {
+		const child = spawn(nvim, ["--clean", "--headless", "--listen", address, "--cmd", "let mapleader=' '", ...command.slice(1)], { env: { ...process.env, ...env }, stdio: "ignore" });
+		running.push(() => child.kill("SIGKILL"));
+		return { block: "real", layer: "real", alive: true, shown: 0, quit() {} } as unknown as Pane;
+	};
+	try {
+		const t = await setup();
+		const { lua, keys } = remote(address);
+		const buffer = () => lua("return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '|')");
+		t.put(lines(1, 9));
+		await t.session.prompt("/review");
+		await agent(t, edit("line 3\n", "three\n"), write("b.txt", "hello\n"), write("c.txt", "c\n"));
+		await until("Neovim runs", () => existsSync(address));
+		// Calls of one turn finish in any order.
+		t.click(t.box().findIndex((it) => it.includes("b.txt")));
+		await until("b.txt is open", async () => (await buffer()) === "hello");
+		await keys("A my unsaved edit<Esc>]r");
+		await until("hidden", async () => !(await buffer()).startsWith("hello"));
+		await t.session.reload();
+		await rejects["/review undo"](t);
+		assert.equal(read(t, "b.txt"), "hello\n");
+		assert.equal(read(t, "c.txt"), undefined);
+		assert.equal(t.get(), lines(1, 9));
+		assert.equal(t.status(), "review: 1 change in 1 file");
+		assert.match(t.said.at(-1)!, /unsaved edits[^\n]*b\.txt/i);
+		await open(t);
+		await until("the draft is shown", async () => (await buffer()) === "hello my unsaved edit");
+		await keys(":write<CR>");
+		await until("saved", () => read(t, "b.txt") === "hello my unsaved edit\n");
+		await until("not modified", async () => !(await lua("return vim.bo.modified")));
+		await rejects["/review, Undo all"](t);
+		assert.equal(read(t, "b.txt"), "hello my unsaved edit\n", "your text is kept");
+		assert.equal(t.status(), undefined);
+		t.session.dispose();
+	} finally {
+		start = usual;
+	}
 });

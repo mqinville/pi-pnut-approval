@@ -50,6 +50,7 @@ is saved over the old file. The same goes for a link, a folder or a file of anot
 - Review stays on while the answer is carried out. It goes off only if nothing is pending after that: pi waits for writes
   that have begun, checks, and switches off in the same synchronous step. So an edit is either recorded with review on,
   or made after it went off. If something is left, review stays on and says so.
+- Rejecting leaves files alone that have unsaved text in the pane, see "Unsaved text and Undo all".
 - A pending file that can't be read is not settled. The exception is Keep all, if it was already unreadable when `/review`
   asked: keeping it does not touch it, and otherwise review could never go off.
 - Baselines of missing files are dropped when review goes off.
@@ -59,7 +60,8 @@ is saved over the old file. The same goes for a link, a folder or a file of anot
 ## Messages
 
 JSON lines over a Unix socket in the temporary folder. pi is the server; its path stays the same across `/reload`, and
-Neovim reconnects.
+Neovim reconnects. After a restart of pi the saved review still has the path of its pane. If nobody listens there any
+more, pi does, so that a pane that stayed open with unsaved text connects again.
 
 Neovim → pi. Each request has an `id`, which the reply repeats.
 
@@ -69,6 +71,8 @@ Neovim → pi. Each request has an `id`, which the reply repeats.
 | `{t:"act", path, token, action, scope, change?, text?, comment?}` | `action` is `accept` or `reject`, `scope` is `change` or `file`, `change` is an index into the view. |
 | `{t:"hide"}` | Minimize the pane and focus pi. |
 | `{t:"dirty"}` | Reply to `close`: there are unsaved changes, so Neovim stays. |
+| `{t:"checked", check, dirty}` | Reply to `check`, with its number. |
+| `{t:"drafts", files:[{path, reverted?}]}` | The buffers with unsaved text, on connecting and when that changes. `reverted`: that text has none of the pending changes of the file any more. Only for display. |
 
 pi → Neovim.
 
@@ -76,8 +80,10 @@ pi → Neovim.
 | --- | --- |
 | `{t:"state", files:[{path, label, changes}]}` | On connecting and after every change to the review. |
 | `{t:"open", path?}` | Go to the first pending change, or to the first one in that file. |
+| `{t:"open", draft:true}` | Go to a buffer with unsaved text. Sent when nothing is pending. |
+| `{t:"check", check, path?}` | Is there unsaved text of this file, or of any? The number is not called `id`, because Neovim would take that for the reply to a request of its own. |
 | `{t:"close"}` | Quit, unless there are unsaved changes. |
-| reply to `view` | `{token, changes, created, disk?, missing?, error?}`. `disk` is the file's text, sent when the hash differs. |
+| reply to `view` | `{token, changes, created, onDisk, disk?, missing?, error?}`. `onDisk` is the number of changes without the unsaved text. `disk` is the file's text, sent when the hash differs. |
 | reply to `act` | `{ok, disk?, missing?, kept?, stale?, error?}`. `kept`: text of yours overlapped the rejected change and was kept. |
 
 A change is `{start, count, old, mine, keeps?}`: `count` lines from `start` (0-based), which a reject replaces with the
@@ -147,3 +153,34 @@ second copy of each open file in memory; files over 10 MB are not remembered.
   copy with `:w <other file>`, load the file with `:e!`, open the review again.
 - While the review itself goes to such a buffer, Neovim's question about the changed file (W12) is held back, because
   the merge or the message above answers it. Anywhere else Neovim still asks.
+
+### Unsaved text and Undo all
+
+The Undo all button, `/review undo` and turning off with Undo all ask the pane about each file, inside the file's mutation queue
+and right before the file is read for the last time. Neovim looks at all loaded buffers of the file: hidden ones, those
+opened through a link, and those marked as unmodified whose text differs from the file. A file with unsaved text stays
+pending. Nothing is saved for the user. Keep all does not ask, because it does not write.
+
+| The pane | A reject |
+| --- | --- |
+| Every connected pane answers `dirty: false` | goes on |
+| One answers `dirty: true` | leaves the file pending |
+| No answer within a second, a wrong one, or the connection closes | leaves this file and the rest pending |
+| Not connected, but Rex finds its block or can't say | the same, after waiting up to 2 seconds for it to connect |
+| Not connected, and Rex says that the block does not exist in any session | goes on |
+| There never was one | goes on |
+
+A pane from before an update does not know `check`, so it counts as not answering. Text typed between the answer and the
+write, some milliseconds later, is not seen by pi, but it is still in the buffer.
+
+A pane with unsaved text, or one that does not answer, is never forgotten: it stays in the saved review when review goes
+off, over `/reload` and when pi quits, and pi keeps listening for it. With nothing pending, the shortcut shows it if it
+has unsaved text or does not say, and never starts a new one. While review is off it is closed when it is minimized
+without unsaved text.
+
+### Changes that are undone by hand
+
+If the unsaved text has none of the changes of a file any more, there is nothing to draw, but the file on disk still has
+them. They stay pending. The pane says so when it happens, when it goes to the file and instead of accepting or
+rejecting, and the box above the chat input marks the file. Saving resolves the changes, and undoing the edit draws them
+again.

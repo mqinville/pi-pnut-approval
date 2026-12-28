@@ -390,7 +390,7 @@ test("turning it off: keep all or reject all", async () => {
 	t.put(lines(1, 9));
 	await t.edit("line 3\n", "three\n");
 	await t.write("new\n", "new.txt");
-	assert.deepEqual(await t.review.settleAll("reject"), { kept: [], changed: [], failed: [] });
+	assert.deepEqual(await t.review.settleAll("reject"), { kept: [], changed: [], unsaved: [], unknown: [], failed: [] });
 	assert.equal(t.get(), lines(1, 9));
 	assert.ok(!existsSync(join(t.root, "new.txt")));
 	await t.edit("line 3\n", "three\n");

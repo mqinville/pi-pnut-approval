@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
@@ -100,10 +100,25 @@ function removeEmpty(dir: string): void {
 	}
 }
 
+/**
+ * Whether a file of the review is there. Throws if something else has its name: a link, a folder, a file of another
+ * user. That is not ours to read, replace, delete or change the permissions of.
+ */
+function owned(path: string): boolean {
+	const stat = lstatSync(path, { throwIfNoEntry: false });
+	if (stat && !(stat.isFile() && stat.uid === (process.getuid?.() ?? stat.uid))) throw new Error(`${path} is not a file of the review`);
+	return !!stat;
+}
+
 /** Give the saved review in one folder to another, if that has none. What was put aside stays where the user was told. */
 export function moveState(from: string, to: string): void {
 	const [source, target] = [join(from, "state.json"), join(to, "state.json")];
-	if (!existsSync(source) || existsSync(target)) return;
+	try {
+		if (!owned(source) || owned(target)) return;
+	} catch {
+		// The Review of that folder warns about it.
+		return;
+	}
 	mkdirSync(to, { recursive: true, mode: 0o700 });
 	renameSync(source, target);
 	removeEmpty(from);
@@ -134,8 +149,8 @@ export class Review {
 		this.file = join(dir, "state.json");
 		this.changed = changed;
 		this.warn = warn;
-		if (!existsSync(this.file)) return;
 		try {
+			if (!owned(this.file)) return;
 			const saved = JSON.parse(readFileSync(this.file, "utf8"));
 			const files = saved.files.map(({ path, created, base, last, changes }: any) => [
 				path,
@@ -158,8 +173,8 @@ export class Review {
 
 	/** Move a state file that can't be read to a name that is not taken, and say where it is. */
 	private putAside(): void {
-		if (this.broken !== undefined && !existsSync(this.file)) this.broken = undefined;
 		if (this.broken === undefined) return;
+		if (!owned(this.file)) return void (this.broken = undefined);
 		for (let i = 0; ; i++) {
 			const place = `${this.file}.bad${i ? `.${i}` : ""}`;
 			try {
@@ -170,7 +185,8 @@ export class Review {
 				throw error;
 			}
 			try {
-				chmodSync(this.file, 0o600);
+				// Permissions belong to the file, not to its name: with a second name, it is also someone else's.
+				if (lstatSync(this.file).nlink === 1) chmodSync(this.file, 0o600);
 				renameSync(this.file, place);
 			} catch (error) {
 				rmSync(place, { force: true });
@@ -186,8 +202,12 @@ export class Review {
 		const dir = dirname(this.file);
 		try {
 			this.putAside();
+			const next = `${this.file}.new`;
+			// Before anything is written or removed. One left by a crash may have other permissions, so it is not reused.
+			const saved = owned(this.file);
+			if (owned(next)) unlinkSync(next);
 			if (!this.on && !this.files.size && !this.notes.length && !this.sent && !this.pane) {
-				for (const file of [this.file, `${this.file}.new`]) rmSync(file, { force: true });
+				if (saved) unlinkSync(this.file);
 				return removeEmpty(dir);
 			}
 			const files = [...this.files].map(([path, { created, base, last, changes }]) => ({
@@ -199,8 +219,8 @@ export class Review {
 			}));
 			mkdirSync(dir, { recursive: true, mode: 0o700 });
 			const { on, pane, notes, sent } = this;
-			writeFileSync(`${this.file}.new`, JSON.stringify({ on, pane, notes, sent, files }), { mode: 0o600 });
-			renameSync(`${this.file}.new`, this.file);
+			writeFileSync(next, JSON.stringify({ on, pane, notes, sent, files }), { flag: "wx", mode: 0o600 });
+			renameSync(next, this.file);
 		} catch (error) {
 			this.warn(`Review not saved, it would be lost on /reload: ${(error as Error).message}`);
 		}

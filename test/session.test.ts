@@ -4,9 +4,9 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { type MockTracker, test } from "node:test";
 import { Review, sha } from "../src/review.ts";
-import { temp, until } from "./helpers.ts";
+import { deferred, temp, turn, until } from "./helpers.ts";
 
 process.env.PI_CODING_AGENT_DIR = temp();
 const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai");
@@ -36,11 +36,20 @@ async function setup(more: object = {}) {
 	const answers: any[] = [];
 	const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text };
 	let box: any;
+	const shutdown = { begun: deferred(), finished: false };
 	const loader = new pi.DefaultResourceLoader({
 		cwd,
 		agentDir: cwd,
 		noExtensions: true,
-		extensionFactories: [extension, (api) => void api.registerProvider(faux.provider as any)],
+		// Handlers run one after the other, so these two are called before and after the extension's.
+		extensionFactories: [
+			(api) => api.on("session_shutdown", () => shutdown.begun.done()),
+			extension,
+			(api) => {
+				api.registerProvider(faux.provider as any);
+				api.on("session_shutdown", () => void (shutdown.finished = true));
+			},
+		],
 	});
 	await loader.reload();
 	const { session } = await pi.createAgentSession({
@@ -93,6 +102,7 @@ async function setup(more: object = {}) {
 		answers,
 		ask,
 		socketPath,
+		shutdown,
 		status: () => statuses.review,
 		box: (width = 60): string[] => box?.render(width) ?? [],
 		click: (y: number, x = 5) => box.handleMouse({ type: "click", button: "left", y, x }),
@@ -332,19 +342,51 @@ test("Keep all and Undo all", async () => {
 const write = (path: string, content: string) => fauxToolCall("write", { path, content });
 const read = (t: { cwd: string }, path: string) => (existsSync(join(t.cwd, path)) ? readFileSync(join(t.cwd, path), "utf8") : undefined);
 
-/** Something that a test finishes when it wants to. */
-function deferred<T = void>() {
-	let done!: (value: T) => void;
-	const promise = new Promise<T>((it) => (done = it));
-	return { promise, done };
-}
-
 type Setup = Awaited<ReturnType<typeof setup>>;
 
 /** Have the agent make these calls in one turn. */
 function agent(t: Setup, ...it: any[]) {
 	t.faux.appendResponses([calls(...it), fauxAssistantMessage("done")]);
 	return t.session.prompt("go");
+}
+
+/** Resolves when a method of the review has been called, once. */
+function called(mock: MockTracker, name: "act" | "settleAll" | "turnOff" | "write"): Promise<void> {
+	const { promise, done } = deferred();
+	const original = Review.prototype[name] as (...args: any[]) => any;
+	const spy = mock.method(Review.prototype, name, function (this: Review, ...args: any[]) {
+		spy.mock.restore();
+		done();
+		return original.apply(this, args);
+	} as any);
+	return promise;
+}
+
+/** Hold up the agent's next write where it waits, to see whether an editor is saving the missing file. */
+function holdWrite(mock: MockTracker) {
+	const [begun, held] = [deferred(), deferred()];
+	const original = Review.prototype.write;
+	const spy = mock.method(Review.prototype, "write", function (this: Review, path: string, content: string) {
+		spy.mock.restore();
+		// The write gets there before it returns its promise, so no other timer is caught.
+		const timer = mock.method(globalThis, "setTimeout", ((done: () => void) => void held.promise.then(done)) as any);
+		try {
+			return original.call(this, path, content);
+		} finally {
+			assert.equal(timer.mock.callCount(), 1, "it waits");
+			timer.mock.restore();
+			begun.done();
+		}
+	});
+	return { begun: begun.promise, release: held.done };
+}
+
+/** Hold the mutation queue of a file. */
+async function holdFile(path: string) {
+	const [holding, held] = [deferred(), deferred()];
+	const holder = pi.withFileMutationQueue(path, () => (holding.done(), held.promise));
+	await holding.promise;
+	return { release: () => (held.done(), holder) };
 }
 
 /** Type /review, and leave its question open. */
@@ -393,27 +435,20 @@ for (const choice of ["Keep all", "Reject all"]) {
 		t.session.dispose();
 	});
 
-	test(`turning off, ${choice}: a write under way when the answer comes is reviewed`, async () => {
+	test(`turning off, ${choice}: a write under way when the answer comes is reviewed`, async ({ mock }) => {
 		const t = await setup();
 		await t.session.prompt("/review");
 		await agent(t, write("a.txt", "a\n"));
 		const question = await ask(t);
-		const original = Review.prototype.write;
-		const entered = deferred();
-		// It now waits, to see whether an editor is saving the missing file.
-		Review.prototype.write = function (path, content) {
-			const run = original.call(this, path, content);
-			entered.done();
-			return run;
-		};
-		try {
-			const working = agent(t, write("b.txt", "b\n"));
-			await entered.promise;
-			await question.answer(choice);
-			await working;
-		} finally {
-			Review.prototype.write = original;
-		}
+		const held = holdWrite(mock);
+		const working = agent(t, write("b.txt", "b\n"));
+		await held.begun;
+		const turningOff = called(mock, "turnOff");
+		const answered = question.answer(choice);
+		await turningOff;
+		await turn();
+		held.release();
+		await Promise.all([answered, working]);
 		assert.equal(read(t, "a.txt"), choice === "Keep all" ? "a\n" : undefined);
 		assert.equal(read(t, "b.txt"), "b\n");
 		assert.equal(t.status(), "review: 1 change in 1 file");
@@ -423,24 +458,18 @@ for (const choice of ["Keep all", "Reject all"]) {
 	});
 }
 
-test("turning off with nothing pending, while a write is under way: it is reviewed", async () => {
+test("turning off with nothing pending, while a write is under way: it is reviewed", async ({ mock }) => {
 	const t = await setup();
 	await t.session.prompt("/review");
-	const original = Review.prototype.write;
-	const entered = deferred();
-	Review.prototype.write = function (path, content) {
-		const run = original.call(this, path, content);
-		entered.done();
-		return run;
-	};
-	try {
-		const working = agent(t, write("b.txt", "b\n"));
-		await entered.promise;
-		await t.session.prompt("/review");
-		await working;
-	} finally {
-		Review.prototype.write = original;
-	}
+	const held = holdWrite(mock);
+	const working = agent(t, write("b.txt", "b\n"));
+	await held.begun;
+	const turningOff = called(mock, "turnOff");
+	const toggled = t.session.prompt("/review");
+	await turningOff;
+	await turn();
+	held.release();
+	await Promise.all([toggled, working]);
 	assert.equal(t.status(), "review: 1 change in 1 file");
 	assert.match(t.said.at(-1)!, /Review stays on/);
 	t.session.dispose();
@@ -532,74 +561,52 @@ test("a question that outlives a reload settles nothing", async () => {
 	}
 });
 
-test("a reload waits for a settlement that has begun", async () => {
+test("a reload waits for a settlement that has begun", async ({ mock }) => {
 	const t = await setup();
 	t.put(lines(1, 9));
 	await t.session.prompt("/review");
 	await agent(t, edit("line 3\n", "three\n"), write("b.txt", "b\n"));
 	const question = await ask(t);
-	// Hold up the settlement of a.txt.
-	const held = deferred();
-	const holding = deferred();
-	const holder = pi.withFileMutationQueue(t.file, () => (holding.done(), held.promise));
-	await holding.promise;
+	const held = await holdFile(t.file);
+	const settling = called(mock, "settleAll");
 	const answered = question.answer("Reject all");
-	await new Promise((done) => setTimeout(done, 20));
-	let reloaded = false;
-	const reload = t.session.reload().then(() => (reloaded = true));
-	await new Promise((done) => setTimeout(done, 200));
-	const early = reloaded;
-	held.done();
-	await Promise.all([holder, answered, reload]);
-	assert.equal(early, false);
+	await settling;
+	const reload = t.session.reload();
+	await t.shutdown.begun.promise;
+	await turn();
+	const waited = !t.shutdown.finished;
+	await Promise.all([held.release(), answered, reload]);
+	assert.ok(waited);
 	assert.equal(t.get(), lines(1, 9));
 	assert.equal(read(t, "b.txt"), undefined);
-	const saved = () => JSON.parse(readFileSync(join(t.cwd, "sessions", "artifacts", t.session.sessionId, "review", "state.json"), "utf8"));
-	assert.deepEqual([saved().on, saved().files, saved().notes.length], [false, [], 2], "off, as was asked; the agent still has to be told");
+	const dir = join(t.cwd, "sessions", "artifacts", t.session.sessionId, "review");
+	const saved = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
+	assert.deepEqual([saved.on, saved.files, saved.notes.length], [false, [], 2], "off, as was asked; the agent still has to be told");
 	await agent(t, edit("line 1\n", "one\n"));
-	assert.ok(!existsSync(join(t.cwd, "sessions", "artifacts", t.session.sessionId, "review")), "told, and nothing was recorded");
+	assert.ok(!existsSync(dir), "told, and nothing was recorded");
 	t.session.dispose();
 });
 
-test("a reload waits for an action of the pane that is under way, so it can't write over the new session's review", async () => {
+test("a reload waits for an action of the pane that is under way, so it can't write over the new session's review", async ({ mock }) => {
 	const t = await setup();
 	t.put(lines(1, 9));
 	await t.session.prompt("/review");
 	await agent(t, edit("line 3\n", "three\n"));
 	const { token } = await t.ask({ t: "view", path: t.file });
-	const original = Review.prototype.act;
-	const entered = deferred();
-	const held = deferred();
-	const holding = deferred();
-	const holder = pi.withFileMutationQueue(t.file, () => (holding.done(), held.promise));
-	await holding.promise;
-	let acted!: Promise<unknown>;
-	Review.prototype.act = function (request) {
-		acted = original.call(this, request);
-		entered.done();
-		return acted as ReturnType<typeof original>;
-	};
-	let early: boolean;
-	try {
-		// The reply may not arrive: the connection closes.
-		void t.ask({ t: "act", path: t.file, token, action: "reject", scope: "file" }).catch(() => {});
-		await entered.promise;
-		let reloaded = false;
-		const reload = t.session.reload().then(() => (reloaded = true));
-		await new Promise((done) => setTimeout(done, 200));
-		early = reloaded;
-		// Without waiting, the new session records this first, and the old action then saves without it.
-		if (early) await agent(t, write("b.txt", "b\n"));
-		held.done();
-		await Promise.all([holder, acted, reload]);
-		if (!early) await agent(t, write("b.txt", "b\n"));
-	} finally {
-		Review.prototype.act = original;
-	}
-	await new Promise((done) => setTimeout(done, 50));
+	const held = await holdFile(t.file);
+	const acting = called(mock, "act");
+	// The reply may not arrive: the connection closes.
+	void t.ask({ t: "act", path: t.file, token, action: "reject", scope: "file" }).catch(() => {});
+	await acting;
+	const reload = t.session.reload();
+	await t.shutdown.begun.promise;
+	await turn();
+	const waited = !t.shutdown.finished;
+	await Promise.all([held.release(), reload]);
+	assert.ok(waited);
+	await agent(t, write("b.txt", "b\n"));
 	const saved = JSON.parse(readFileSync(join(t.cwd, "sessions", "artifacts", t.session.sessionId, "review", "state.json"), "utf8"));
 	assert.deepEqual(saved.files.map((it: any) => it.path), [join(t.cwd, "b.txt")]);
-	assert.equal(early, false);
 	assert.equal(t.get(), lines(1, 9));
 	t.session.dispose();
 });

@@ -37,7 +37,9 @@ disk, not to a branch of the conversation, so `/tree` does not change it.
 
 A `state.json` that can't be read is moved to `state.json.bad`, or `state.json.bad.1` and so on if that exists, and the
 warning says where. These files are never removed or replaced, and stay there on a `/fork`. If the move fails, nothing
-is saved over the old file. An empty review removes its own `state.json`, and the folder only if nothing else is in it.
+is saved over the old file. The same goes for a link, a folder or a file of another user with the name `state.json` or
+`state.json.new`: pi does not read, replace or remove it, and warns that the review is not saved. An empty review removes its own
+`state.json`, and the folder only if nothing else is in it.
 
 ## Keep all, Undo all and turning off
 

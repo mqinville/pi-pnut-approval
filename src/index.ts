@@ -38,6 +38,7 @@ class Session {
 	private readonly server: PaneServer;
 	private readonly pi: ExtensionAPI;
 	private readonly ctx: ExtensionContext;
+	private settling = false;
 	private tracked = false;
 	private launched = false;
 	/** The message for a pane that is still starting. */
@@ -112,6 +113,34 @@ class Session {
 		ctx.ui.notify("Review is off.", "info");
 	}
 
+	/** "Keep all" and "Undo all". Applies to what is pending now, not to what the agent adds in the meantime. */
+	async settleAll(action: "accept" | "reject"): Promise<void> {
+		const { review, ctx } = this;
+		const shown = review.snapshot();
+		if (!shown.size) return ctx.ui.notify("Nothing to review.", "info");
+		if (this.settling) return;
+		this.settling = true;
+		try {
+			const count = this.count();
+			if (action === "reject") {
+				const created = this.files().filter((it) => it.created);
+				const text = created.length ? `New files are deleted: ${created.map((it) => it.label).join(", ")}` : "The files go back to how they were before the agent's edits. Your own edits stay.";
+				if (!(await ctx.ui.confirm(`Undo ${count}?`, text))) return;
+			}
+			const { kept, changed, failed } = await review.settleAll(action, shown);
+			const names = (paths: string[]) => paths.map((it) => label(it, ctx.cwd)).join(", ");
+			const problems = [
+				kept.length && `You had edited some of these changes, so your text was kept in: ${names(kept)}`,
+				changed.length && `Changed in the meantime, so still pending: ${names(changed)}`,
+				failed.length && `Not settled: ${failed.join("; ")}`,
+			].filter(Boolean);
+			if (problems.length) ctx.ui.notify(problems.join("\n"), "warning");
+			else ctx.ui.notify(`${action === "accept" ? "Kept" : "Undid"} ${count}.`, "info");
+		} finally {
+			this.settling = false;
+		}
+	}
+
 	async end(reason: string): Promise<void> {
 		this.ended = true;
 		await this.queue;
@@ -145,8 +174,14 @@ class Session {
 		this.redrawBox = () => {};
 		this.ctx.ui.setWidget("review", (tui, theme) => {
 			this.redrawBox = () => tui.requestRender();
-			const open = (path?: string) => void this.open(path).catch((error) => this.ctx.ui.notify(`Review: ${messageOf(error)}`, "error"));
-			return new ReviewBox(() => this.files(), theme, `${SHORTCUT} to review`, open);
+			const report = (error: unknown) => this.ctx.ui.notify(`Review: ${messageOf(error)}`, "error");
+			return new ReviewBox(
+				() => this.files(),
+				theme,
+				`${SHORTCUT} to review`,
+				(path) => void this.open(path).catch(report),
+				(action) => void this.settleAll(action).catch(report),
+			);
 		});
 	}
 
@@ -238,11 +273,26 @@ export default function pnutApproval(pi: ExtensionAPI): void {
 		if (!session) return;
 		await body(session).catch((error) => ctx.ui.notify(`Review: ${messageOf(error)}`, "error"));
 	};
-	const toggle = run((it) => it.toggle());
+	const actions: Record<string, ReturnType<typeof run>> = {
+		"": run((it) => it.toggle()),
+		keep: run((it) => it.settleAll("accept")),
+		undo: run((it) => it.settleAll("reject")),
+	};
 
 	pi.registerCommand("review", {
-		description: "Turn review of the agent's edits on or off for this session",
-		handler: (_args, ctx) => toggle(ctx),
+		description: "Turn review of the agent's edits on or off for this session (or: keep, undo)",
+		getArgumentCompletions: (prefix) => {
+			const options = [
+				{ value: "keep", label: "keep", description: "Keep all pending changes" },
+				{ value: "undo", label: "undo", description: "Undo all pending changes" },
+			].filter((it) => it.value.startsWith(prefix));
+			return options.length ? options : null;
+		},
+		handler: async (args, ctx) => {
+			const action = Object.hasOwn(actions, args.trim()) ? actions[args.trim()] : undefined;
+			if (action) await action(ctx);
+			else ctx.ui.notify("Usage: /review, /review keep or /review undo", "warning");
+		},
 	});
 	pi.registerShortcut(SHORTCUT, { description: "Open the pending changes", handler: run((it) => it.open()) });
 

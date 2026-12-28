@@ -67,7 +67,11 @@ async function setup(files: Record<string, string>) {
 		stop: () => server.stop(),
 		send: (it: object) => server.send(it),
 		exited: () => exited,
-		get: (name?: string) => readFileSync(path(name), "utf8"),
+		/** Neovim moves the file away for a moment while it saves. */
+		get: (name?: string) => {
+			for (let i = 0; i < 100 && !existsSync(path(name)); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+			return readFileSync(path(name), "utf8");
+		},
 		put: (text: string, name?: string) => writeFileSync(path(name), text),
 		edit: (oldText: string, newText: string, name = "a.txt") => edit.execute("1", { path: name, edits: [{ oldText, newText }] }, undefined, undefined, ctx),
 		write: (content: string, name = "a.txt") => write.execute("1", { path: name, content }, undefined, undefined, ctx),

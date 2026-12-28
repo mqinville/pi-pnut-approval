@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
@@ -68,6 +68,22 @@ function read(path: string): string | null {
 	}
 	const text = data.toString("utf8");
 	if (text.includes("\0") || !Buffer.from(text).equals(data)) throw new Error("not a UTF-8 text file");
+	return text;
+}
+
+/**
+ * Read a file that an editor may be saving at this moment. Neovim moves the old file away before it writes the new one,
+ * and other editors empty it first. So a file that is missing, or that changed just now, has to stay the same for a bit.
+ */
+async function readSettled(path: string, last?: string[]): Promise<string | null> {
+	let text = read(path);
+	for (let i = 0; i < 20; i++) {
+		if (text !== null && (text === last?.join("") || Date.now() - statSync(path, { throwIfNoEntry: false })?.mtimeMs! > 100)) break;
+		await new Promise((done) => setTimeout(done, 30));
+		const again = read(path);
+		if (again === text) break;
+		text = again;
+	}
 	return text;
 }
 
@@ -153,7 +169,7 @@ export class Review {
 		const known = this.files.get(key);
 		let before: string | null | undefined;
 		try {
-			before = read(key);
+			before = await readSettled(key, known?.last);
 		} catch {
 			// Not reviewable: pi's tool writes it, or reports what is wrong.
 		}
@@ -185,9 +201,9 @@ export class Review {
 	}
 
 	/** Read a file and take edits by others into its review. */
-	private look(path: string): { disk: string | null; rec?: Rec } {
-		const disk = read(path);
+	private async look(path: string): Promise<{ disk: string | null; rec?: Rec }> {
 		const rec = this.files.get(path);
+		const disk = await readSettled(path, rec?.last);
 		if (!rec) return { disk };
 		let now: Rec | undefined = rec;
 		if (disk !== null) now = fold(rec, split(disk));
@@ -204,8 +220,8 @@ export class Review {
 	}
 
 	/** What the pane shows for a file, with the buffer's unsaved text if there is any. */
-	private see(path: string, text?: string): { disk: string | null; rec?: Rec; token: string } {
-		const { disk, rec } = this.look(path);
+	private async see(path: string, text?: string): Promise<{ disk: string | null; rec?: Rec; token: string }> {
+		const { disk, rec } = await this.look(path);
 		const seen = rec && disk !== null && text !== undefined ? fold(rec, split(text)) : rec;
 		return { disk, rec: seen, token: sha(JSON.stringify([seen?.created, seen?.base, seen?.changes, disk, text])) };
 	}
@@ -213,7 +229,7 @@ export class Review {
 	view(path: string, basedOn: string | undefined, text?: string): Promise<View> {
 		return withFileMutationQueue(path, async () => {
 			try {
-				const { disk, rec, token } = this.see(path, text);
+				const { disk, rec, token } = await this.see(path, text);
 				if (disk === null) return { token, changes: [], created: false, missing: true };
 				const changes = (rec?.changes ?? []).map((it) => ({ start: it.c, count: it.d - it.c, old: rec!.base.slice(it.a, it.b).join(""), mine: !!it.mine }));
 				return { token, changes, created: !!rec?.created, ...(sha(disk) !== basedOn && { disk }) };
@@ -226,7 +242,7 @@ export class Review {
 	/** Accept or reject what a view showed. Does nothing if the file, or the review of it, is not as shown any more. */
 	act({ path, token, action, scope, change = 0, text, comment }: ActRequest): Promise<ActReply> {
 		return withFileMutationQueue(path, async () => {
-			const seen = this.see(path, text);
+			const seen = await this.see(path, text);
 			if (!seen.rec || seen.disk === null || seen.token !== token || !seen.rec.changes[change]) return { stale: true };
 			const which = scope === "file" ? seen.rec.changes.map((_, i) => i) : [change];
 			return this.settle(path, seen.rec, seen.disk, which, action, comment);
@@ -251,27 +267,38 @@ export class Review {
 		return { ok: true, ...(content === null ? { missing: true } : { disk: content }), kept: notes.some((it) => it.kept) };
 	}
 
-	/** Settle everything that is pending. Returns the files where text of the user was kept, and those that failed. */
-	async settleAll(action: Action): Promise<{ kept: string[]; failed: string[] }> {
+	/** The review as it is now, for settleAll(). */
+	snapshot(): Map<string, Rec> {
+		return new Map([...this.files].filter(([path]) => !this.gone.has(path)));
+	}
+
+	/**
+	 * Settle everything that is pending, or only what was in `shown`: files that changed since then are left alone.
+	 * Returns the files where text of the user was kept, those that changed, and those that failed.
+	 */
+	async settleAll(action: Action, shown?: Map<string, Rec>): Promise<{ kept: string[]; changed: string[]; failed: string[] }> {
 		const kept: string[] = [];
+		const changed: string[] = [];
 		const failed: string[] = [];
-		for (const path of [...this.files.keys()]) {
+		for (const path of [...(shown ?? this.files).keys()]) {
 			await withFileMutationQueue(path, async () => {
 				try {
-					const { disk, rec } = this.look(path);
+					const { disk, rec } = await this.look(path);
 					if (!rec) return;
+					// Every edit makes a new record.
+					if (shown && rec !== shown.get(path)) return void changed.push(path);
 					if (disk === null) this.keep(path, undefined);
 					else if (this.settle(path, rec, disk, rec.changes.map((_, i) => i), action).kept) kept.push(path);
 				} catch (error) {
 					// Keeping a file as it is does not need to read it.
-					if (action === "accept") this.keep(path, undefined);
+					if (action === "accept" && !shown) this.keep(path, undefined);
 					else failed.push(`${path}: ${(error as Error).message}`);
 				}
 			});
 		}
 		this.save();
 		this.changed();
-		return { kept, failed };
+		return { kept, changed, failed };
 	}
 
 	/** The message that tells the agent about rejections, if there are any. `delivered` looks for an earlier one. */

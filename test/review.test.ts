@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { type Action, Review, sha } from "../src/review.ts";
@@ -255,7 +255,7 @@ test("turning it off: keep all or reject all", async () => {
 	t.put(lines(1, 9));
 	await t.edit("line 3\n", "three\n");
 	await t.write("new\n", "new.txt");
-	assert.deepEqual(await t.review.settleAll("reject"), { kept: [], failed: [] });
+	assert.deepEqual(await t.review.settleAll("reject"), { kept: [], changed: [], failed: [] });
 	assert.equal(t.get(), lines(1, 9));
 	assert.ok(!existsSync(join(t.root, "new.txt")));
 	await t.edit("line 3\n", "three\n");
@@ -312,4 +312,35 @@ test("a broken state file is put aside", async () => {
 	mkdirSync(join(t.root, "state"));
 	t.put('{"on":true,"files":[]}', join(t.root, "state", "state.json"));
 	assert.equal(t.open().take(t.root, () => false), undefined);
+});
+
+test("a file that an editor is saving right now is not taken for missing or cut short", async () => {
+	const t = setup();
+	const text = lines(1, 9);
+	/** Neovim moves the file away and writes a new one; other editors empty it first. */
+	const save = async (how: "move" | "empty", content: string) => {
+		if (how === "move") renameSync(t.file, `${t.file}~`);
+		else t.put("");
+		await new Promise((done) => setTimeout(done, 10));
+		t.put(content);
+	};
+	for (const how of ["move", "empty"] as const) {
+		t.put(text);
+		const saved = save(how, text.replace("line 9\n", "mine\n"));
+		await t.write("agent\n");
+		await saved;
+		assert.equal(t.review.files.get(t.file)?.created, false, how);
+		t.put("agent\n");
+		await t.act("reject");
+		assert.equal(t.get(), text.replace("line 9\n", "mine\n"), how);
+	}
+	// A look during a save does not drop the review of a new file either.
+	unlinkSync(t.file);
+	await t.write("new\n");
+	const saved = save("move", "new\n");
+	await t.review.view(t.file, undefined);
+	await saved;
+	assert.equal(t.count(), "1");
+	await t.act("reject");
+	assert.ok(!existsSync(t.file));
 });

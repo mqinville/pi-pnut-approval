@@ -11,6 +11,10 @@ export interface BoxFile {
 }
 
 const ROWS = 6;
+const BUTTONS = [
+	{ label: "Keep all", action: "accept", color: "toolDiffAdded" },
+	{ label: "Undo all", action: "reject", color: "toolDiffRemoved" },
+] as const;
 
 /** The box above the chat input: each file with pending changes, and how many lines they add and remove. */
 export class ReviewBox implements Component {
@@ -18,8 +22,13 @@ export class ReviewBox implements Component {
 	private readonly theme: Theme;
 	private readonly hint: string;
 	private readonly open: (path?: string) => void;
+	private readonly settle: (action: "accept" | "reject") => void;
+	/** Where the bottom edge was drawn, and the buttons in it. */
+	private bottom = 0;
+	private buttons: { from: number; to: number; action: "accept" | "reject" }[] = [];
 
-	constructor(files: () => BoxFile[], theme: Theme, hint: string, open: (path?: string) => void) {
+	constructor(files: () => BoxFile[], theme: Theme, hint: string, open: (path?: string) => void, settle: (action: "accept" | "reject") => void) {
+		this.settle = settle;
 		this.files = files;
 		this.theme = theme;
 		this.hint = hint;
@@ -49,7 +58,19 @@ export class ReviewBox implements Component {
 		}
 		const more = files.length - this.shown(files).length;
 		if (more) out.push(edge("│") + line(theme.fg("dim", ` … ${more} more files`), "", " ") + edge("│"));
-		return [...out, edge("╰") + line("", theme.fg("dim", ` ${this.hint} `) + edge("─"), "─") + edge("╯")];
+		let left = "";
+		this.buttons = BUTTONS.map(({ label, action, color }) => {
+			left += edge("─ ");
+			const from = 1 + visibleWidth(left);
+			left += `${theme.fg(color, theme.bold(label))} `;
+			return { from, to: from + label.length, action };
+		});
+		const hint = ` ${this.hint} ─`;
+		// The buttons matter more than the hint.
+		const right = visibleWidth(left) + hint.length <= inner ? theme.fg("dim", hint.slice(0, -1)) + edge("─") : "";
+		if (visibleWidth(left) > inner) this.buttons = [];
+		this.bottom = out.length;
+		return [...out, edge("╰") + line(this.buttons.length ? left : "", right, "─") + edge("╯")];
 	}
 
 	private shown(files: BoxFile[]): BoxFile[] {
@@ -57,10 +78,12 @@ export class ReviewBox implements Component {
 		return files.length > ROWS + 1 ? files.slice(0, ROWS) : files;
 	}
 
-	/** Fullscreen mode only: a click opens the review, at the file that was clicked. */
+	/** Fullscreen mode only: a click on a button settles everything, any other opens the review, at the file that was clicked. */
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (event.type !== "click" || event.button !== "left") return undefined;
-		this.open(this.shown(this.files())[event.y - 1]?.path);
+		const button = event.y === this.bottom && this.buttons.find((it) => event.x >= it.from && event.x < it.to);
+		if (button) this.settle(button.action);
+		else this.open(this.shown(this.files())[event.y - 1]?.path);
 		return { handled: true };
 	}
 

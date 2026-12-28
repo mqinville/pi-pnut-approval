@@ -33,7 +33,7 @@ async function setup() {
 	const faux = fauxProvider({ provider: "faux" });
 	const statuses: Record<string, string | undefined> = {};
 	const said: string[] = [];
-	const answers: string[] = [];
+	const answers: any[] = [];
 	const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text };
 	let box: any;
 	const loader = new pi.DefaultResourceLoader({
@@ -57,6 +57,11 @@ async function setup() {
 		setStatus: (key: string, text?: string) => (statuses[key] = text),
 		setWidget: (_key: string, make?: (tui: any, theme: any) => any) => (box = make?.({ requestRender() {} }, theme)),
 		select: async () => answers.shift(),
+		confirm: async (...text: string[]) => {
+			said.push(text.join(" "));
+			const answer = answers.shift();
+			return typeof answer === "function" ? answer() : answer;
+		},
 	};
 	await session.bindExtensions({ uiContext: new Proxy(ui, { get: (it, key) => it[key] ?? (() => {}) }), mode: "tui" } as any);
 	const file = join(cwd, "a.txt");
@@ -85,7 +90,12 @@ async function setup() {
 		socketPath,
 		status: () => statuses.review,
 		box: (width = 60): string[] => box?.render(width) ?? [],
-		click: (y: number) => box.handleMouse({ type: "click", button: "left", y }),
+		click: (y: number, x = 5) => box.handleMouse({ type: "click", button: "left", y, x }),
+		/** Click a button in the bottom edge. */
+		press: (label: string) => {
+			const drawn = box.render(60);
+			box.handleMouse({ type: "click", button: "left", y: drawn.length - 1, x: drawn.at(-1).indexOf(label) + 2 });
+		},
 		get: () => readFileSync(file, "utf8"),
 		put: (text: string) => writeFileSync(file, text),
 		act: async (action: string, more: object = {}) => {
@@ -223,7 +233,7 @@ test("the box above the input lists files with the lines added and removed", asy
 	assert.match(box[0], /^╭─ Review 2 files ─+ \+3 −2 ─╮$/);
 	assert.match(box[1], /^│ a\.txt +2 changes  \+2 −2 │$/);
 	assert.match(box[2], /^│ src\/b\.txt +new, 1 change  \+1 −0 │$/);
-	assert.match(box[3], /ctrl\+alt\+r to review ─╯$/);
+	assert.match(box[3], /^╰─ Keep all ─ Undo all ─+ ctrl\+alt\+r to review ─╯$/);
 	for (const width of [24, 33, 60, 200]) for (const line of t.box(width)) assert.equal(visibleWidth(line), width);
 
 	// A click opens the review at that file, once Neovim is there.
@@ -238,5 +248,49 @@ test("the box above the input lists files with the lines added and removed", asy
 	t.answers.push("Keep all");
 	await t.session.prompt("/review");
 	assert.deepEqual(t.box(), []);
+	t.session.dispose();
+});
+
+test("Keep all and Undo all", async () => {
+	const t = await setup();
+	t.put(lines(1, 9));
+	await t.session.prompt("/review");
+	const round = () => {
+		t.faux.appendResponses([
+			calls(edit("line 3\n", "three\n"), edit("line 7\n", "seven\n"), fauxToolCall("write", { path: "b.txt", content: "b\n" })),
+			fauxAssistantMessage("done"),
+		]);
+		return t.session.prompt("go");
+	};
+	await round();
+	t.answers.push(false);
+	t.press("Undo all");
+	await until("asked", () => t.said.some((it) => /Undo 3 changes in 2 files\? New files are deleted: b\.txt/.test(it)));
+	await new Promise((done) => setTimeout(done, 50));
+	assert.equal(t.status(), "review: 3 changes in 2 files", "cancelled");
+
+	// While the question is open, a file changes: only the other one is undone.
+	t.answers.push(() => (t.put(t.get().replace("line 9\n", "mine\n")), true));
+	t.press("Undo all");
+	await until("undone", () => t.said.some((it) => /still pending: a\.txt/.test(it)));
+	assert.ok(!existsSync(join(t.cwd, "b.txt")));
+	assert.equal(t.status(), "review: 2 changes in 1 file");
+	t.answers.push(true);
+	await t.session.prompt("/review undo");
+	assert.equal(t.get(), lines(1, 8) + "mine\n");
+	assert.equal(t.status(), "review: on");
+
+	await round();
+	assert.match(t.session.messages.map((it: any) => JSON.stringify(it.content)).join(), /rejected the following changes/);
+	const before = t.get();
+	t.press("Keep all");
+	await until("kept", () => t.status() === "review: on");
+	assert.equal(t.get(), before);
+	assert.ok(existsSync(join(t.cwd, "b.txt")));
+	await t.session.prompt("/review keep");
+	assert.match(t.said.at(-1)!, /Nothing to review/);
+	await t.session.prompt("/review nonsense");
+	assert.match(t.said.at(-1)!, /Usage/);
+	assert.equal(t.status(), "review: on");
 	t.session.dispose();
 });

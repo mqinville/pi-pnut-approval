@@ -22,7 +22,12 @@ pi (TypeScript, `src/`) owns the review. Neovim (Lua, `nvim/review.lua`) shows i
 
 An edit by the agent is added to `changes`. When the file on disk differs from `last`, someone other than the agent's
 tools edited it. That edit goes into `base` as well, so it is not reviewed and survives a reject. If it overlaps a
-pending change it goes into that change's `mine`.
+pending change it goes into that change's `mine`. If there is text of yours in `mine` already that the agent has since
+overwritten, the new edit replaces only the parts of it that it overlaps.
+
+A change is dropped when the file has the baseline again, for example because you undid it by hand. If the *agent* puts
+the baseline back over text of yours, the change stays, with the same lines in `base` and `last`: accepting it keeps the
+baseline, rejecting it restores `mine`. Both ranges can even be empty, when the agent removes a line that you had edited.
 
 The changes are carried along with each edit. Comparing `base` with the file again could pair the lines differently and
 show a line of yours as the agent's.

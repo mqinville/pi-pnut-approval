@@ -140,6 +140,64 @@ test("overlapping edits: the user's text stays, with a warning and an honest not
 	assert.match(t.review.take(t.root, () => false)!.content, /a\.txt, line 4 \(the user had edited this change/);
 });
 
+test("the agent restoring the original keeps the user's version recoverable", async () => {
+	for (const looked of [false, true])
+		for (const reloaded of [false, true])
+			for (const second of [false, true])
+				for (const action of ["reject", "accept"] as const) {
+					const t = setup();
+					const name = JSON.stringify({ looked, reloaded, second, action });
+					const file = (first: string, last: string) => `${first}\nb\nc\n${last}\n`;
+					t.put(file("original", "d"));
+					await t.review.write(t.file, file("agent", second ? "D" : "d"));
+					const last = second ? "D" : "d";
+					t.put(file("user", last));
+					if (looked) assert.equal((await t.review.view(t.file, undefined)).changes[0].mine, true, name);
+					await (reloaded ? t.open() : t.review).write(t.file, file("original", last));
+					const review = reloaded ? t.open() : t.review;
+					assert.equal(t.get(), file("original", last), name);
+					assert.equal(t.count(review), second ? "2" : "1", name);
+					if (second) {
+						assert.ok((await t.act(action, 0, {}, review)).ok, name);
+						assert.equal(t.get(), file(action === "reject" ? "user" : "original", "D"), name);
+						assert.equal(t.count(review), "1", name);
+					}
+					const { kept } = await review.settleAll(action);
+					assert.deepEqual(kept, action === "reject" && !second ? [t.file] : [], name);
+					assert.equal(t.get(), file(action === "reject" ? "user" : "original", action === "reject" ? "d" : last), name);
+					assert.equal(t.count(review), "", name);
+					assert.deepEqual(t.warnings, []);
+				}
+});
+
+test("the user restoring the original resolves the change, and writing the same text is none", async () => {
+	for (const looked of [false, true]) {
+		const t = setup();
+		t.put("original\n");
+		await t.write("original\n");
+		assert.equal(t.count(), "");
+		await t.write("agent\n");
+		t.put("user\n");
+		if (looked) await t.review.view(t.file, undefined);
+		await t.write("agent 2\n");
+		t.put("original\n");
+		assert.deepEqual((await t.review.view(t.file, undefined)).changes, []);
+		assert.equal(t.count(), "");
+		await t.write("original\n");
+		assert.equal(t.count(t.open()), "");
+	}
+});
+
+test("the note about a restored original shows what was undone", async () => {
+	const t = setup();
+	t.put("original\n");
+	await t.write("agent\n");
+	t.put("user\n");
+	await t.write("original\n");
+	assert.equal((await t.act("reject")).kept, true);
+	assert.deepEqual(t.review.notes[0].diff, ["-user", "+original"]);
+});
+
 test("stale actions do nothing", async () => {
 	const t = setup();
 	t.put(lines(1, 20));

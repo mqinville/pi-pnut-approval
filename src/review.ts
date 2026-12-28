@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { type Change, fold, type Rec, record, settle } from "./changes.ts";
+import { type Change, fold, type Rec, record, same, settle } from "./changes.ts";
 import { split } from "./lines.ts";
 import { type Note, noteText } from "./notes.ts";
 import type { PaneRef } from "./rex.ts";
@@ -314,6 +314,9 @@ export class Review {
 
 function describe(path: string, rec: Rec, { a, b, c, d, mine }: Change, comment?: string): Note {
 	const lines = (sign: string, text: string[]) => text.map((line) => sign + line.replace(/\r?\n$/, ""));
-	const diff = [...lines("-", rec.base.slice(a, b)), ...lines("+", rec.last.slice(c, d))];
+	const now = rec.last.slice(c, d);
+	// What was undone. Where the user had the last word nothing was, so that shows the edit from the baseline on.
+	const old = mine && !same(mine, now) ? mine : rec.base.slice(a, b);
+	const diff = [...lines("-", old), ...lines("+", now)];
 	return { path, line: c + 1, diff, created: rec.created, kept: !!mine, ...(comment && { comment }) };
 }

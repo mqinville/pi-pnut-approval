@@ -30,6 +30,21 @@ show a line of yours as the agent's.
 The state is saved in `artifacts/<session id>/review/state.json` beside the pi session. It belongs to the files on
 disk, not to a branch of the conversation, so `/tree` does not change it.
 
+## Keep all, Undo all and turning off
+
+- What gets settled is what was pending when the question was asked (`snapshot`), for Keep all without a question when it
+  was pressed. Every edit makes a new record, so a file whose record is another one by then has changed: it is left
+  pending, and so is a file that was added. Before the question of `/review`, pi reads the files once more, so edits of
+  yours made until then are part of it.
+- Review stays on while the answer is carried out. It goes off only if nothing is pending after that: pi waits for writes
+  that have begun, checks, and switches off in the same synchronous step. So an edit is either recorded with review on,
+  or made after it went off. If something is left, review stays on and says so.
+- A pending file that can't be read is not settled. The exception is Keep all, if it was already unreadable when `/review`
+  asked: keeping it does not touch it, and otherwise review could never go off.
+- Baselines of missing files are dropped when review goes off.
+- `/reload` and ending the session wait for a settlement that has begun, and for writes, views and actions under way,
+  before the last save. They do not wait for a question; its answer does nothing any more.
+
 ## Messages
 
 JSON lines over a Unix socket in the temporary folder. pi is the server; its path stays the same across `/reload`, and

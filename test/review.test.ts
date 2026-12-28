@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { type Action, Review, sha } from "../src/review.ts";
 import { trackedTools } from "../src/tools.ts";
-import { temp } from "./helpers.ts";
+import { temp, until } from "./helpers.ts";
 
 function setup() {
 	const root = temp();
@@ -267,6 +267,41 @@ test("turning it off: keep all or reject all", async () => {
 	t.review.take(t.root, () => true);
 	t.review.take(t.root, () => true);
 	assert.ok(!existsSync(join(t.root, "state")), "nothing is left behind");
+});
+
+test("turning off waits for a write under way, and refuses while something is pending", async () => {
+	const t = setup();
+	const write = t.write("new\n");
+	await until("the write has begun", () => (t.review as any).busy.size);
+	assert.equal(await t.review.turnOff(), false);
+	await write;
+	assert.equal(t.count(), "1");
+	assert.equal(t.open().on, true);
+	await t.act("accept");
+	assert.equal(await t.review.turnOff(), true);
+	assert.ok(!existsSync(join(t.root, "state")));
+
+	// A look at a missing file that is under way does not bring its review back either.
+	t.review.on = true;
+	await t.write("newer\n");
+	unlinkSync(t.file);
+	await t.review.settleAll("accept", new Map());
+	const view = t.review.view(t.file, undefined);
+	while (!(await t.review.turnOff())) await view;
+	await view;
+	assert.equal(t.review.files.size, 0);
+});
+
+test("idle: an action under way is finished and saved", async () => {
+	const t = setup();
+	t.put(lines(1, 9));
+	await t.edit("line 3\n", "three\n");
+	const { token } = await t.review.view(t.file, undefined);
+	const act = t.review.act({ path: t.file, token, action: "reject", scope: "file" });
+	await t.review.idle();
+	assert.equal(t.get(), lines(1, 9));
+	assert.equal(t.open().pending().length, 0);
+	assert.ok((await act).ok);
 });
 
 test("notes name the change and the comment, and are sent again if they did not arrive", async () => {

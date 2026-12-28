@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { type Change, fold, type Rec, record, same, settle } from "./changes.ts";
+import { type Change, fold, type Rec, record, restored, same, settle } from "./changes.ts";
 import { split } from "./lines.ts";
 import { type Note, noteText } from "./notes.ts";
 import type { PaneRef } from "./rex.ts";
@@ -13,8 +13,12 @@ export type Action = "accept" | "reject";
 export interface ViewChange {
 	start: number;
 	count: number;
+	/** What rejecting puts in the place of these lines: the baseline, or text of the user. */
 	old: string;
+	/** Text of the user overlapped the change, and `old` is that text. */
 	mine: boolean;
+	/** Rejecting leaves the lines as they are, because the user had the last word. */
+	keeps?: true;
 }
 export interface View {
 	token: string;
@@ -144,7 +148,7 @@ export class Review {
 		}
 	}
 
-	/** Pending changes per file, and the lines they add and remove. */
+	/** Pending changes per file, and the lines they add and remove: those of the user where rejecting restores them. */
 	pending(): { path: string; changes: number; added: number; removed: number; created: boolean }[] {
 		return [...this.files]
 			.filter(([path]) => !this.gone.has(path))
@@ -152,7 +156,7 @@ export class Review {
 				path,
 				changes: changes.length,
 				added: changes.reduce((sum, it) => sum + it.d - it.c, 0),
-				removed: changes.reduce((sum, it) => sum + it.b - it.a, 0),
+				removed: changes.reduce((sum, it) => sum + (it.mine ? it.mine.length : it.b - it.a), 0),
 				created,
 			}));
 	}
@@ -231,7 +235,11 @@ export class Review {
 			try {
 				const { disk, rec, token } = await this.see(path, text);
 				if (disk === null) return { token, changes: [], created: false, missing: true };
-				const changes = (rec?.changes ?? []).map((it) => ({ start: it.c, count: it.d - it.c, old: rec!.base.slice(it.a, it.b).join(""), mine: !!it.mine }));
+				const changes = (rec?.changes ?? []).map((it): ViewChange => {
+					const old = restored(rec!, it);
+					const keeps = it.mine && same(old, rec!.last.slice(it.c, it.d));
+					return { start: it.c, count: it.d - it.c, old: old.join(""), mine: !!it.mine, ...(keeps && { keeps }) };
+				});
 				return { token, changes, created: !!rec?.created, ...(sha(disk) !== basedOn && { disk }) };
 			} catch (error) {
 				return { token: "", changes: [], created: false, error: (error as Error).message };
@@ -312,11 +320,13 @@ export class Review {
 	}
 }
 
-function describe(path: string, rec: Rec, { a, b, c, d, mine }: Change, comment?: string): Note {
+function describe(path: string, rec: Rec, change: Change, comment?: string): Note {
+	const { a, b, c, d, mine } = change;
 	const lines = (sign: string, text: string[]) => text.map((line) => sign + line.replace(/\r?\n$/, ""));
 	const now = rec.last.slice(c, d);
 	// What was undone. Where the user had the last word nothing was, so that shows the edit from the baseline on.
-	const old = mine && !same(mine, now) ? mine : rec.base.slice(a, b);
+	const undone = restored(rec, change);
+	const old = same(undone, now) ? rec.base.slice(a, b) : undone;
 	const diff = [...lines("-", old), ...lines("+", now)];
 	return { path, line: c + 1, diff, created: rec.created, kept: !!mine, ...(comment && { comment }) };
 }

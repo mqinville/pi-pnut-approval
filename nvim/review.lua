@@ -198,6 +198,20 @@ end
 --- The line a change is reached at. A change that only removes lines has none of its own.
 local function row_of(buf, change) return math.min(change.start, api.nvim_buf_line_count(buf) - 1) end
 
+--- The lines a reject brings back, as they are drawn above a change. None if it leaves the text as it is.
+local function removed(change)
+  if change.keeps or change.old == "" then return {} end
+  return vim.split((change.old:gsub("\n$", "")), "\n", { plain = true })
+end
+
+--- What a reject does, where that is not going back to what was there before the agent.
+local function outcome(change)
+  if not change.mine then return "" end
+  if change.keeps then return " with your edits, reject keeps this text" end
+  if change.old == "" then return " with your edits, reject restores your version, which has nothing here" end
+  return " with your edits, reject restores your text"
+end
+
 local function draw(buf)
   local st = M.bufs[buf]
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
@@ -208,9 +222,8 @@ local function draw(buf)
         api.nvim_buf_set_extmark(buf, ns, line, 0, { line_hl_group = "PnutReviewAdd", priority = 90 })
       end
     end
-    local label = (" %d/%d%s%s"):format(i, #st.changes, st.created and " new file" or "", change.mine and " with your edits" or "")
-    local old = change.old == "" and {} or vim.split((change.old:gsub("\n$", "")), "\n", { plain = true })
-    local lines = vim.tbl_map(function(text) return virtual(text, vim.o.columns) end, old)
+    local label = (" %d/%d%s%s"):format(i, #st.changes, st.created and " new file" or "", outcome(change))
+    local lines = vim.tbl_map(function(text) return virtual(text, vim.o.columns) end, removed(change))
     api.nvim_buf_set_extmark(buf, ns, row, 0, {
       virt_lines = #lines > 0 and lines or nil,
       -- After the last line of the file there is no line to be above of.
@@ -238,9 +251,9 @@ local function go(buf, index)
   api.nvim_win_set_cursor(0, { row + 1, 0 })
   vim.cmd("normal! zvzz")
   -- Removed lines above the first line of the window are only visible as filler.
-  local removed = select(2, change.old:gsub("\n", "\n")) + (change.old:match("[^\n]$") and 1 or 0)
-  if removed > 0 and (row == 0 or vim.fn.line("w0") == row + 1) then
-    vim.fn.winrestview({ topline = row + 1, topfill = math.min(removed, api.nvim_win_get_height(0) - 1) })
+  local count = #removed(change)
+  if count > 0 and (row == 0 or vim.fn.line("w0") == row + 1) then
+    vim.fn.winrestview({ topline = row + 1, topfill = math.min(count, api.nvim_win_get_height(0) - 1) })
   end
 end
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type Action, Review, sha } from "../src/review.ts";
+import { type Action, Review, sha, type View } from "../src/review.ts";
 import { trackedTools } from "../src/tools.ts";
 import { temp } from "./helpers.ts";
 
@@ -196,6 +196,82 @@ test("the note about a restored original shows what was undone", async () => {
 	await t.write("original\n");
 	assert.equal((await t.act("reject")).kept, true);
 	assert.deepEqual(t.review.notes[0].diff, ["-user", "+original"]);
+});
+
+/** What rejecting leaves according to a view: `old` in the place of each change. */
+function preview(text: string, view: View): string {
+	const all = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+	for (const it of [...view.changes].reverse()) all.splice(it.start, it.count, it.old);
+	return all.join("");
+}
+
+test("the view shows what rejecting restores", async () => {
+	type T = ReturnType<typeof setup>;
+	const agent = (text: string) => (t: T) => t.review.write(t.file, text);
+	const user = (text: string) => (t: T) => t.put(text);
+	const cases: { name: string; start?: string; steps: ((t: T) => unknown)[]; unsaved?: string; old: string; mine: boolean; keeps?: true; result: string | null }[] = [
+		{ name: "agent only", start: "base\n", steps: [agent("agent\n")], old: "base\n", mine: false, result: "base\n" },
+		{ name: "user edit overwritten", start: "base\n", steps: [agent("agent1\n"), user("mine\n"), agent("agent2\n")], old: "mine\n", mine: true, result: "mine\n" },
+		{ name: "user edit still there", start: "base\n", steps: [agent("agent\n"), user("mine\n")], old: "mine\n", mine: true, keeps: true, result: "mine\n" },
+		{ name: "baseline put back", start: "base\n", steps: [agent("agent\n"), user("mine\n"), agent("base\n")], old: "mine\n", mine: true, result: "mine\n" },
+		{ name: "user removed it, agent wrote again", start: "a\nbase\n", steps: [agent("a\nagent\n"), user("a\n"), agent("a\nagent2\n")], old: "", mine: true, result: "a\n" },
+		{ name: "agent removed an edited line", start: "a\nb\n", steps: [agent("a\nagent\nb\n"), user("a\nmine\nb\n"), agent("a\nb\n")], old: "mine\n", mine: true, result: "a\nmine\nb\n" },
+		{ name: "unsaved edit", start: "base\n", steps: [agent("agent\n")], unsaved: "mine\n", old: "mine\n", mine: true, keeps: true, result: "mine\n" },
+		{ name: "a newline that the next line needs", start: "a\nb", steps: [agent("a\nagent\n"), user("a\nmine"), agent("a\nagent2\n"), user("a\nagent2\nend\n")], old: "mine\n", mine: true, result: "a\nmine\nend\n" },
+		{ name: "new file", steps: [agent("agent\n")], old: "", mine: false, result: null },
+		{ name: "edited new file", steps: [agent("agent\n"), user("mine\n")], old: "mine\n", mine: true, keeps: true, result: "mine\n" },
+		{ name: "edited new file, written again", steps: [agent("agent\n"), user("mine\n"), agent("agent2\n")], old: "mine\n", mine: true, result: "mine\n" },
+		{ name: "emptied new file, written again", steps: [agent("agent\n"), user(""), agent("agent2\n")], old: "", mine: true, result: "" },
+	];
+	for (const { name, start, steps, unsaved, old, mine, keeps, result } of cases)
+		for (const reloaded of [false, true]) {
+			const t = setup();
+			if (start !== undefined) t.put(start);
+			for (const step of steps) await step(t);
+			const review = reloaded ? t.open() : t.review;
+			const view = await review.view(t.file, undefined, unsaved);
+			assert.equal(view.changes.length, 1, name);
+			assert.equal(view.changes[0].old, old, name);
+			assert.equal(view.changes[0].mine, mine, name);
+			assert.equal(view.changes[0].keeps, keeps, name);
+			assert.equal(preview(unsaved ?? t.get(), view), result ?? "", name);
+			assert.equal((await review.act({ path: t.file, token: view.token, action: "reject", scope: "change", change: 0, text: unsaved })).ok, true, name);
+			assert.equal(existsSync(t.file) ? t.get() : null, result, name);
+		}
+});
+
+test("random histories: what the view shows is what rejecting does", async () => {
+	let seed = 5;
+	const next = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % 65536 % n;
+	for (let i = 0; i < 12; i++) {
+		const t = setup();
+		const edit = (who: string) => {
+			const all = existsSync(t.file) ? t.get().split("\n") : [];
+			all.splice(next(all.length + 1), next(3), ...Array.from({ length: next(3) }, () => `${who}${next(3)}`));
+			return all.join("\n");
+		};
+		if (i % 4) t.put("a\nb\nc\nd\ne\n");
+		for (let step = 0; step < 6; step++) {
+			if (step % 2 && existsSync(t.file)) t.put(edit("user"));
+			else await t.review.write(t.file, edit("agent"));
+		}
+		const unsaved = next(3) ? undefined : edit("unsaved");
+		for (;;) {
+			const view = await t.review.view(t.file, undefined, unsaved);
+			if (!view.changes.length) break;
+			const before = unsaved ?? t.get();
+			const change = next(view.changes.length);
+			const expected = preview(before, { ...view, changes: [view.changes[change]] });
+			assert.equal(view.changes[change].keeps ?? false, view.changes[change].mine && expected === before);
+			const scope = next(2) ? "file" : "change";
+			const whole = preview(before, view);
+			const reply = await t.review.act({ path: t.file, token: view.token, action: "reject", scope, change, text: unsaved });
+			if (reply.missing) assert.equal(scope === "file" ? whole : expected, "");
+			// A last line without a newline gets one when something follows it now.
+			else assert.equal(t.get().replace(/\n$/, ""), (scope === "file" ? whole : expected).replace(/\n$/, ""));
+			if (unsaved !== undefined) break;
+		}
+	}
 });
 
 test("stale actions do nothing", async () => {

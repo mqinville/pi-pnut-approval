@@ -59,7 +59,12 @@ pi → Neovim.
 | reply to `view` | `{token, changes, created, disk?, missing?, error?}`. `disk` is the file's text, sent when the hash differs. |
 | reply to `act` | `{ok, disk?, missing?, kept?, stale?, error?}`. `kept`: text of yours overlapped the rejected change and was kept. |
 
-A change is `{start, count, old, mine}`: `count` lines from `start` (0-based) replaced the lines `old`.
+A change is `{start, count, old, mine, keeps?}`: `count` lines from `start` (0-based), which a reject replaces with the
+text `old`. That is the baseline, or your text if `mine` is true. `keeps` is true if your text is what the file has there
+already: a reject then changes nothing, so the pane draws no removed lines. The label of a change with `mine` says which
+of the two it is. For a new file without edits of yours `old` is empty, and a reject deletes the file.
+
+`old` is always what a reject leaves, not what the agent replaced. Where the two differ, the baseline is not shown.
 
 ## Stale views
 

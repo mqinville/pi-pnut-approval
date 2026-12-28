@@ -144,11 +144,18 @@ function whole(pieces: string[][]): string[] {
 	return lines.map((line, i) => (i < lines.length - 1 && !line.endsWith("\n") ? line + end : line));
 }
 
+/** The lines that rejecting a change leaves in its place. */
+export function restored({ base, last }: Rec, { a, b, c, d, mine }: Change): string[] {
+	const text = mine ?? base.slice(a, b);
+	if (d === last.length || !text.length || text.at(-1)!.endsWith("\n")) return text;
+	return whole([last.slice(0, c), text, last.slice(d)]).slice(c, c + text.length);
+}
+
 /** Settle change `index`. Without a result the file has to be deleted. */
 export function settle(rec: Rec, index: number, action: "accept" | "reject"): Rec | undefined {
 	const { a, b, c, d, mine } = rec.changes[index];
 	if (action === "reject" && rec.created && !mine) return undefined;
-	const text = action === "accept" ? rec.last.slice(c, d) : (mine ?? rec.base.slice(a, b));
+	const text = action === "accept" ? rec.last.slice(c, d) : restored(rec, rec.changes[index]);
 	const [inBase, inLast] = [text.length - (b - a), text.length - (d - c)];
 	return {
 		created: false,

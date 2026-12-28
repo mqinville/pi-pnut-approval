@@ -30,7 +30,7 @@ Accept and reject act on the change under the cursor, then move to the next one.
 ## What to expect
 
 - **The diff is not against git.** It starts from the file as it was just before the agent first touched it, so your uncommitted work is not in it.
-- **Your own edits are not reviewed and survive a reject.** Where one overlaps the rejected change, your text stays and you get a warning. The whole change then stays as you left it, including lines of the agent around your edit.
+- **Your own edits are not reviewed and survive a reject.** Where one overlaps the rejected change, your text stays and you get a warning. The whole change then stays as you left it, including lines of the agent around your edit. If the agent then overwrites your text, the diff shows your text as the old lines, and a reject restores it.
 - **Nothing happens to text you have not seen.** If the file changed since it was shown, accept and reject refuse and show it again.
 - **Rejecting a file the agent created deletes it**, unless you edited it.
 - **Unsaved changes are kept** when the agent edits the same file. Accepting or rejecting in a file with unsaved changes also saves them, without format-on-save.

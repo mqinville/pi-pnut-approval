@@ -1,0 +1,139 @@
+import { diff, type Hunk } from "./lines.ts";
+
+/** A pending change: baseline lines [a, b) became lines [c, d) of the file. */
+export interface Change extends Hunk {
+	/** What rejecting leaves, if that is not the baseline: text of the user that overlapped the change. */
+	mine?: string[];
+}
+
+/** A file under review. See docs/protocol.md. */
+export interface Rec {
+	/** The agent created the file: it is one change, and rejecting it deletes the file. */
+	created: boolean;
+	/** The file with every pending change rejected. */
+	base: string[];
+	/** The content last seen on disk. */
+	last: string[];
+	/** In order, and never touching. */
+	changes: Change[];
+}
+
+export const same = (x: string[], y: string[]) => x.length === y.length && x.every((line, i) => line === y[i]);
+
+/** The agent wrote the file. `before` is what was there just before, or null for no file. */
+export function record(rec: Rec | undefined, before: string[] | null, after: string[]): Rec {
+	if (!rec) {
+		if (before) rec = { created: false, base: before, last: before, changes: [] };
+		else return { created: true, base: [], last: after, changes: [{ a: 0, b: 0, c: 0, d: after.length }] };
+	}
+	return compose(before ? fold(rec, before) : rec, after, true);
+}
+
+/** Someone other than the agent edited the file: that goes into the baseline, or into `mine` where it overlaps a change. */
+export const fold = (rec: Rec, next: string[]): Rec => compose(rec, next, false);
+
+/**
+ * Apply an edit, last → next, to the review. The changes are carried along instead of comparing the baseline with the
+ * file again: a new comparison could pair the lines differently and take a line of the user for one of the agent.
+ */
+function compose(rec: Rec, next: string[], agent: boolean): Rec {
+	if (same(rec.last, next)) return rec;
+	if (rec.created) {
+		const mine = agent ? rec.changes[0].mine : next;
+		return { ...rec, last: next, changes: [{ a: 0, b: 0, c: 0, d: next.length, ...(mine && { mine }) }] };
+	}
+	const { base, last } = rec;
+	type Item = { from: number; to: number; change?: Change; edit?: Hunk };
+	const items: Item[] = [
+		...rec.changes.map((change) => ({ from: change.c, to: change.d, change })),
+		...diff(last, next).map((edit) => ({ from: edit.a, to: edit.b, edit })),
+	];
+	items.sort((p, q) => p.from - q.from || p.to - q.to);
+	const groups: { from: number; to: number; changes: Change[]; edits: Hunk[] }[] = [];
+	for (const item of items) {
+		let group = groups.at(-1);
+		// An edit of the user that only touches a change is separate, except when both are at the same point between
+		// two lines: their order would be a guess.
+		const point = group && item.from === item.to && group.from === group.to && item.from === group.from;
+		if (!group || !(item.from < group.to || point || (agent && item.from === group.to))) {
+			groups.push((group = { from: item.from, to: item.to, changes: [], edits: [] }));
+		}
+		group.to = Math.max(group.to, item.to);
+		if (item.change) group.changes.push(item.change);
+		if (item.edit) group.edits.push(item.edit);
+	}
+	const newBase: string[] = [];
+	const changes: Change[] = [];
+	let copied = 0;
+	let shift = 0; // from the baseline to last
+	let editShift = 0; // from last to next
+	for (const group of groups) {
+		const [a, c] = [group.from - shift, group.from + editShift];
+		for (const it of group.changes) shift += growth(it);
+		for (const it of group.edits) editShift += growth(it);
+		const [b, d] = [group.to - shift, group.to + editShift];
+		newBase.push(...base.slice(copied, a));
+		const start = newBase.length;
+		const text = next.slice(c, d);
+		if (!agent && group.changes.length === 0) newBase.push(...text);
+		else {
+			newBase.push(...base.slice(a, b));
+			let mine = !agent && group.edits.length ? text : undefined;
+			if (!mine && group.changes.some((it) => it.mine)) mine = rejected(base, a, b, group.changes);
+			changes.push({ a: start, b: newBase.length, c, d, ...(mine && { mine }) });
+		}
+		copied = b;
+	}
+	newBase.push(...base.slice(copied));
+	return tidy({ created: false, base: newBase, last: next, changes });
+}
+
+/** Join changes that touch, split those with unchanged lines inside, and drop those that change nothing. */
+function tidy(rec: Rec): Rec {
+	const joined: Change[] = [];
+	for (const it of rec.changes) {
+		const previous = joined.at(-1);
+		if (!previous || it.a > previous.b) {
+			joined.push(it);
+			continue;
+		}
+		const mine = previous.mine || it.mine ? rejected(rec.base, previous.a, it.b, [previous, it]) : undefined;
+		joined[joined.length - 1] = { a: previous.a, b: it.b, c: previous.c, d: it.d, ...(mine && { mine }) };
+	}
+	const changes = joined.flatMap((it) => {
+		const [old, text] = [rec.base.slice(it.a, it.b), rec.last.slice(it.c, it.d)];
+		if (it.mine) return same(old, text) ? [] : [it];
+		return diff(old, text).map(({ a, b, c, d }) => ({ a: a + it.a, b: b + it.a, c: c + it.c, d: d + it.c }));
+	});
+	return { ...rec, changes };
+}
+
+const growth = ({ a, b, c, d }: Hunk) => d - c - (b - a);
+
+/** What rejecting `changes` leaves of baseline lines [a, b). */
+function rejected(base: string[], a: number, b: number, changes: Change[]): string[] {
+	const out: string[] = [];
+	let at = a;
+	for (const it of changes) {
+		out.push(...base.slice(at, it.a), ...(it.mine ?? base.slice(it.a, it.b)));
+		at = it.b;
+	}
+	return [...out, ...base.slice(at, b)];
+}
+
+/** Settle change `index`. Without a result the file has to be deleted. */
+export function settle(rec: Rec, index: number, action: "accept" | "reject"): Rec | undefined {
+	const { a, b, c, d, mine } = rec.changes[index];
+	if (action === "reject" && rec.created && !mine) return undefined;
+	const text = action === "accept" ? rec.last.slice(c, d) : (mine ?? rec.base.slice(a, b));
+	const [inBase, inLast] = [text.length - (b - a), text.length - (d - c)];
+	return {
+		created: false,
+		base: [...rec.base.slice(0, a), ...text, ...rec.base.slice(b)],
+		last: [...rec.last.slice(0, c), ...text, ...rec.last.slice(d)],
+		changes: rec.changes.flatMap((it, i) => {
+			if (i === index) return [];
+			return [i < index ? it : { ...it, a: it.a + inBase, b: it.b + inBase, c: it.c + inLast, d: it.d + inLast }];
+		}),
+	};
+}

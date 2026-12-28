@@ -1,0 +1,19 @@
+{
+  "name": "pi-pnut-approval",
+  "version": "0.1.0",
+  "description": "Review what a pi agent changed, change by change, as an inline diff in your own Neovim, in a floating Rex pane.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-package", "pi", "pi-extension", "review", "diff", "neovim", "rex"],
+  "files": ["src", "nvim", "docs", "README.md", "LICENSE"],
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "link-pi": "node scripts/link-pi.mjs",
+    "test": "node scripts/link-pi.mjs && node --test test/*.test.ts"
+  }
+}

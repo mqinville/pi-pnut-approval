@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { fold, type Rec, record, settle } from "../src/changes.ts";
+import { diff, split } from "../src/lines.ts";
+
+const text = (...lines: (string | number)[]) => lines.map((line) => `${line}\n`);
+const numbers = text(1, 2, 3, 4, 5, 6, 7, 8, 9);
+const changes = (rec: Rec) => rec.changes;
+const accept = (rec: Rec, i = 0) => settle(rec, i, "accept")!;
+const reject = (rec: Rec, i = 0) => settle(rec, i, "reject")!;
+const agent = (before: string[] | null, after: string[]) => record(undefined, before, after);
+
+/** Small, repetitive files: the hard case for a diff. */
+function random(seed: number) {
+	const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+	const lines = (n: number) => Array.from({ length: Math.floor(next() * n) }, () => `${" ".repeat(Math.floor(next() * 2))}${"abc"[Math.floor(next() * 3)]}\n`);
+	/** Replace a random range. */
+	const edit = (x: string[]) => {
+		const at = Math.floor(next() * (x.length + 1));
+		return [...x.slice(0, at), ...lines(4), ...x.slice(at + Math.floor(next() * 3))];
+	};
+	return { next, lines, edit };
+}
+
+test("splitting keeps the exact text", () => {
+	for (const it of ["", "a", "a\n", "a\r\nb", "\n\n", "a\n\nb\n"]) assert.equal(split(it).join(""), it);
+});
+
+test("diff: rebuilds the new text, with unchanged lines between hunks", () => {
+	const { lines, edit } = random(1);
+	for (let i = 0; i < 3000; i++) {
+		const x = lines(12);
+		const y = i % 2 ? lines(12) : edit(edit(x));
+		const out: string[] = [];
+		let [at, to] = [0, 0];
+		for (const { a, b, c, d } of diff(x, y)) {
+			assert.ok(at === 0 || a > at, "separated");
+			assert.deepEqual(x.slice(at, a), y.slice(to, c));
+			out.push(...x.slice(at, a), ...y.slice(c, d));
+			[at, to] = [b, d];
+		}
+		assert.deepEqual([...out, ...x.slice(at)], y);
+	}
+});
+
+test("diff: large rewrites stay fast and keep what is common", () => {
+	const x = Array.from({ length: 20000 }, (_, i) => `x${i}\n`);
+	const y = x.map((line, i) => (i % 2 ? line : `y${i}\n`));
+	const start = Date.now();
+	assert.equal(diff(x, y).length, 10000);
+	assert.equal(diff(x, x.map((_, i) => `z${i}\n`)).length, 1);
+	assert.ok(Date.now() - start < 3000, `${Date.now() - start} ms`);
+});
+
+test("diff: an added function is shown whole", () => {
+	const x = split("f() {\n  1\n}\n\ng() {\n  2\n}\n");
+	const y = split("f() {\n  1\n}\n\nh() {\n  3\n}\n\ng() {\n  2\n}\n");
+	const [hunk] = diff(x, y);
+	assert.equal(y.slice(hunk.c, hunk.d).join(""), "h() {\n  3\n}\n\n");
+});
+
+test("several changes in one file are settled one by one", () => {
+	let rec = agent(numbers, text(1, "two", 3, 4, "five", 6, 7, 9));
+	assert.equal(changes(rec).length, 3);
+	rec = accept(rec);
+	rec = reject(rec);
+	assert.deepEqual(rec.last, text(1, "two", 3, 4, 5, 6, 7, 9));
+	assert.equal(changes(rec).length, 1);
+	rec = reject(rec);
+	assert.deepEqual(rec.last, text(1, "two", 3, 4, 5, 6, 7, 8, 9));
+	assert.equal(changes(rec).length, 0);
+});
+
+test("the user's own edits are not reviewed and survive a reject", () => {
+	let rec = agent(numbers, text(1, "two", 3, 4, 5, 6, 7, 8, 9));
+	rec = fold(rec, text(0, 1, "two", 3, 4, 5, 6, "seven", 9));
+	assert.equal(changes(rec).length, 1);
+	assert.equal(changes(rec)[0].mine, undefined);
+	assert.deepEqual(reject(rec).last, text(0, 1, 2, 3, 4, 5, 6, "seven", 9));
+});
+
+test("the user's lines right next to a change are separate", () => {
+	let rec = agent(numbers, text(1, 2, 3, "new", 4, 5, 6, 7, 8, 9));
+	rec = fold(rec, text(1, 2, 3, "mine", "new", "too", 4, 5, 6, 7, 8, 9));
+	assert.deepEqual(reject(rec).last, text(1, 2, 3, "mine", "too", 4, 5, 6, 7, 8, 9));
+});
+
+test("overlapping edits keep the user's text", () => {
+	let rec = agent(numbers, text(1, "two", "three", "four", 5, 6, 7, 8, 9));
+	const mine = text(1, "two", "THREE", "four", 5, 6, 7, 8, 9);
+	rec = fold(rec, mine);
+	const [change] = changes(rec);
+	assert.ok(change.mine);
+	assert.deepEqual(reject(rec).last, mine);
+	// The agent then replaces that text: rejecting brings the user's version back, not the baseline.
+	rec = record(rec, mine, text(1, "zwei", 5, 6, 7, 8, 9));
+	assert.deepEqual(reject(rec).last, mine);
+	assert.deepEqual(accept(rec).base, text(1, "zwei", 5, 6, 7, 8, 9));
+});
+
+test("undoing a change by hand resolves it", () => {
+	const rec = fold(agent(numbers, text(1, "two", 3, 4, 5, 6, 7, 8, 9)), numbers);
+	assert.equal(changes(rec).length, 0);
+});
+
+test("a created file is one change; rejecting deletes it unless the user edited it", () => {
+	let rec = agent(null, text("a", "b"));
+	assert.equal(changes(rec).length, 1);
+	assert.equal(reject(rec), undefined);
+	assert.equal(changes(agent(null, [])).length, 1, "an empty file");
+	rec = fold(rec, text("a", "b", "mine"));
+	assert.deepEqual(reject(rec).last, text("a", "b", "mine"));
+	rec = record(rec, text("a", "b", "mine"), text("z"));
+	assert.deepEqual(reject(rec).last, text("a", "b", "mine"));
+	assert.deepEqual(accept(rec).base, text("z"));
+});
+
+test("an agent edit that moves lines around does not claim the user's", () => {
+	let rec = agent(text("c"), text("a"));
+	rec = fold(rec, text("mine", "a"));
+	rec = record(rec, rec.last, text("c", "mine", "a"));
+	assert.deepEqual(reject(rec, 0).last, text("mine", "a"));
+	assert.deepEqual(reject(rec, 1).last, text("c", "mine", "c"));
+});
+
+test("random histories: no line of the user is lost, and settling is exact", () => {
+	const { next, lines, edit } = random(7);
+	for (let i = 0; i < 20000; i++) {
+		const start = lines(14);
+		let rec = agent(start, edit(start));
+		let user = 0;
+		for (let step = 0; step < 6; step++) {
+			if (next() < 0.5) rec = record(rec, rec.last, edit(rec.last));
+			else {
+				const at = Math.floor(next() * (rec.last.length + 1));
+				rec = fold(rec, [...rec.last.slice(0, at), `user${user++}\n`, ...rec.last.slice(at + Math.floor(next() * 2))]);
+			}
+			// The changes describe exactly the difference between the baseline and the file.
+			let [a, c] = [0, 0];
+			for (const it of rec.changes) {
+				assert.deepEqual(rec.base.slice(a, it.a), rec.last.slice(c, it.c));
+				assert.ok(a === 0 || it.a > a, "separated");
+				[a, c] = [it.b, it.d];
+			}
+			assert.deepEqual(rec.base.slice(a), rec.last.slice(c));
+		}
+		const kept = rec.last.filter((line) => line.startsWith("user"));
+		while (rec.changes.length) {
+			const count = rec.changes.length;
+			// Never lost to a reject, unless it brings back an older version the agent had overwritten.
+			const index = Math.floor(next() * count);
+			const older = rec.changes[index].mine;
+			rec = settle(rec, index, next() < 0.7 ? "reject" : "accept")!;
+			assert.equal(rec.changes.length, count - 1);
+			if (older) break;
+			for (const line of kept) assert.ok(rec.last.includes(line), `${line} lost`);
+		}
+		if (!rec.changes.length) assert.deepEqual(rec.base, rec.last);
+	}
+});

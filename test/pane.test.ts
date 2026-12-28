@@ -849,6 +849,9 @@ test("goes to unsaved text when nothing is pending", async () => {
 	await until("drawn", t.drawn);
 	await t.keys(" rA");
 	await until("nothing pending", () => t.review.pending().length === 0);
+	await until("settled in the pane", async () => (await t.bar()).includes("Nothing pending"));
+	await t.keys(" r?");
+	await until("help", t.float);
 	t.send({ t: "open", draft: true });
 	await until("shown", async () => (await t.name()) === "c.txt");
 	assert.equal(await t.buffer(), "start draft\nkeep\nfinish");
@@ -867,6 +870,7 @@ test("a change that is undone by hand but not saved: says so, and saving or undo
 	await t.keys("3Gccfinish<Esc>");
 	await until("told", () => told(1));
 	await until("pi knows", reverted);
+	await until("explained in the bar", async () => (await t.bar()).includes("save to resolve on disk"));
 	assert.deepEqual(t.drafts(), [{ path: t.path("a.txt"), reverted: true }]);
 	assert.equal(await t.drawn(), "");
 	for (const [i, keys] of [" ra", " rR"].entries()) {

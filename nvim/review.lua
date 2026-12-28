@@ -194,8 +194,11 @@ local function report()
   pipe:write(message)
 end
 
+local close_help
+
 --- Go to unsaved text, for when nothing is pending.
 local function open_draft()
+  close_help()
   if vim.fn.mode() ~= "n" then vim.cmd("stopinsert") end
   local bufs = api.nvim_list_bufs()
   table.insert(bufs, 1, api.nvim_get_current_buf())
@@ -265,7 +268,8 @@ local function connect()
       rest = rest .. data
       local lines = vim.split(rest, "\n", { plain = true })
       rest = table.remove(lines)
-      for _, line in ipairs(lines) do vim.schedule(function() receive(line) end) end
+      -- A scheduled message from before a disconnect belongs to the old connection only.
+      for _, line in ipairs(lines) do vim.schedule(function() if pipe == new then receive(line) end end) end
     end)
   end)
 end
@@ -316,7 +320,9 @@ local function hint(buf, index, width)
   local file, before, total = progress(buf)
   local help = typed.help .. " help"
   local options
-  if total == 0 then
+  if M.bufs[buf].reverted then
+    options = { { REVERTED, help }, { REVERTED }, { "Reverted in buffer · :w to save" }, { "Unsaved · :w" }, { "Unsaved" } }
+  elseif total == 0 then
     local chat = typed.chat .. " chat"
     options = { { "Nothing pending", chat, help }, { "Nothing pending", chat }, { "Nothing pending" }, { typed.chat } }
   else
@@ -430,7 +436,7 @@ end
 local help
 
 --- Returns true if it was open.
-local function close_help()
+close_help = function()
   local it = help
   help = nil
   if not it or not api.nvim_win_is_valid(it.win) then return false end
@@ -581,9 +587,9 @@ function M.refresh(buf, done)
     end
     if api.nvim_buf_get_changedtick(buf) ~= tick then return M.refresh(buf) end
     st.token, st.changes, st.created, st.tick, st.text = reply.token, reply.changes, reply.created, tick, text
-    draw(buf)
     local before = st.reverted
     st.reverted = text ~= st.disk and #reply.changes == 0 and (reply.onDisk or 0) > 0
+    draw(buf)
     report()
     local callback = st.done
     st.done = nil

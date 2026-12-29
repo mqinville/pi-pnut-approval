@@ -537,6 +537,8 @@ local function sync(buf, disk, undoable)
     if merged ~= loaded then
       -- Its own undo step.
       vim.bo[buf].undolevels = vim.bo[buf].undolevels
+      -- The reload can make the buffer nonmodifiable again (a modeline, an autocmd). The user had made it modifiable.
+      vim.bo[buf].modifiable = true
       set_text(buf, merged)
     end
     if conflict then

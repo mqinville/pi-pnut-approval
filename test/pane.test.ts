@@ -269,6 +269,55 @@ test("unsaved text where the agent edits: the buffer keeps it, with a warning", 
 	assert.equal(t.get(), lines(1, 9).replace("line 3\n", "three\n").replace("line 7\n", "mine\n"));
 });
 
+const body = lines(1, 9);
+
+/** The reload makes the buffer nonmodifiable again: the draft is still put back, merged with the new edit. */
+async function keepsDraftAfterReload(files: Record<string, string>, config?: string) {
+	const t = await setup(files, false, config);
+	await t.edit("line 3\n", "three\n");
+	await t.open();
+	await t.lua("vim.bo.modifiable = true");
+	await t.keys("7Gccmine<Esc>");
+	await t.edit("line 8\n", "eight\n");
+	await until("merged", async () => /eight/.test(await t.buffer()));
+	assert.match(await t.buffer(), /three\nline 4[^]*line 6\nmine\neight\nline 9/);
+	assert.equal(await t.modified(), true);
+	assert.ok(!t.get().includes("mine"), "only the user saves");
+	assert.equal(await t.lua("return vim.bo.modifiable"), true);
+}
+
+test("a draft is kept when a modeline makes the reloaded buffer nonmodifiable", async () => {
+	await keepsDraftAfterReload({ "a.txt": `${body}# vim: noma\n` });
+});
+
+test("a draft is kept when an autocmd makes the reloaded buffer nonmodifiable", async () => {
+	await keepsDraftAfterReload({ "a.txt": body }, "au BufReadPost * setlocal nomodifiable");
+});
+
+test("a clean nonmodifiable buffer reloads and stays nonmodifiable", async () => {
+	const t = await setup({ "a.txt": `${body}# vim: noma\n` });
+	await t.edit("line 3\n", "three\n");
+	await t.open();
+	await t.edit("line 8\n", "eight\n");
+	await until("reloaded", async () => /eight/.test(await t.buffer()));
+	assert.equal(await t.lua("return vim.bo.modifiable"), false);
+	assert.equal(await t.modified(), false);
+});
+
+test("a draft in a buffer that is nonmodifiable before the reload is left alone, with a warning", async () => {
+	const t = await setup({ "a.txt": body });
+	await t.edit("line 3\n", "three\n");
+	await t.open();
+	await t.keys("7Gccmine<Esc>");
+	await t.lua("vim.bo.modifiable = false");
+	await t.edit("line 8\n", "eight\n");
+	await until("warned", async () => /nonmodifiable/.test(await t.said()));
+	assert.match(await t.buffer(), /line 6\nmine\nline 8\n?/);
+	assert.ok(!/eight/.test(await t.buffer()));
+	assert.equal(await t.modified(), true);
+	assert.match(t.get(), /eight/);
+});
+
 test("the text that a reject restores is drawn before it is done", async () => {
 	const t = await setup({ "a.txt": "base\nb\n" });
 	await t.write("agent1\nb\n");
